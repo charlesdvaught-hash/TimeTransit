@@ -33,7 +33,10 @@ term ──► suggestions merge ──► candidate set ──► reachability 
 1. `Panel.tsx` collects the term; `suggestions.ts` merges local Overture rows,
    Photon tag/name hits, and TomTom results, scored by name relevance. Results
    publish **once** (1.4 s cap, shimmer meanwhile) — no partial-result flicker.
-   An "All ~N matches" row keeps category searches generic.
+   An "All ~N matches — best on route" row keeps generic searches unpinned
+   (kind-led types and any segment with ≥2 place matches) so the optimizer
+   weighs candidates; Enter picks suggestions[0], so the aggregate lands
+   first unless a name is an exact match.
 2. `useTripSearch.run(term)` resolves candidates: free text fuzzy-matches
    category synonyms → OSM tags (`matchCategory` in `core.ts`) and merges
    tag-filtered results with name matches, so "groery store" and "Walmart"

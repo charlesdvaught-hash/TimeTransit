@@ -170,12 +170,16 @@ export function ResultsList({ controller }: { controller: TransitController }) {
             nameScore(segment, p.kind) > nameScore(segment, p.name),
         );
         const covered = types.some((t) => nameScore(segment, t.label) >= 400);
-        if (kindLed.length >= 2 && !covered)
+        // Also offer the aggregate when several specific places match but
+        // none is kind-led (brand/agency names like "DMV" or "Trader Joes") —
+        // Enter then defaults to "best on route" instead of pinning place[0].
+        const pool = Math.max(kindLed.length, places.length);
+        if (pool >= 2 && !covered)
           types.push({
             id: "type-any",
             kind: "type",
             label: segment,
-            detail: `All ~${kindLed.length} nearby matches`,
+            detail: `All ~${pool} matches — best on route`,
           });
         const exact =
           places.length > 0 && nameScore(segment, places[0].label) >= 500;
