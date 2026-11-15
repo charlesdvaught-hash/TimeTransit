@@ -105,3 +105,40 @@ describe("departure snapshot", () => {
     );
   });
 });
+
+describe("dominant-leg deep pass", () => {
+  it("times beyond the top 6 when one leg dominates >50% of best ETAs", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => place(`a${i}`));
+    const find = async (q: string) =>
+      q === "far" ? many : [place("b1")];
+    const route = vi.fn(async (p: Place) =>
+      trip(p.id === "a8" ? 90 : p.id.startsWith("a") ? 600 : 60),
+    );
+    const resolved = await resolveTripCandidates(
+      [
+        { ...stop, id: "a", label: "far" },
+        { ...stop, id: "b", label: "near" },
+      ],
+      find,
+      route,
+    );
+    // a8 sits past the top-6 slice; it was only timed because leg A's
+    // best (600) exceeded half of (600+60). It wins at 90.
+    expect(route.mock.calls.map(([p]) => p.id)).toContain("a8");
+    expect(resolved[0].candidates[0].id).toBe("a8");
+  });
+  it("keeps the 6-candidate cap when no leg dominates", async () => {
+    const find = async () =>
+      Array.from({ length: 12 }, (_, i) => place(`c${i}`));
+    const route = vi.fn(async () => trip(100));
+    await resolveTripCandidates(
+      [
+        { ...stop, id: "a", label: "x" },
+        { ...stop, id: "b", label: "y" },
+      ],
+      find,
+      route,
+    );
+    expect(route).toHaveBeenCalledTimes(12); // 6 + 6, no deep pass
+  });
+});
