@@ -181,11 +181,11 @@ export function ResultsList({ controller }: { controller: TransitController }) {
             label: segment,
             detail: `All ~${pool} matches — best on route`,
           });
-        const exact =
-          places.length > 0 && nameScore(segment, places[0].label) >= 500;
-        const list = (
-          exact ? [...places, ...types] : [...types, ...places]
-        ).slice(0, 10);
+        // Always category-first — the app's purpose is picking the best
+        // reachable instance, so type/aggregate rows lead and Enter explores
+        // the pool. Specific places stay one arrow-down away for the cases
+        // the user really meant THAT spot.
+        const list = [...types, ...places].slice(0, 10);
         setSuggestions(list);
         setActive(0);
         setSearching(false);
