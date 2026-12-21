@@ -118,6 +118,8 @@ export function AdventureAssistant({
     const a = applyAdventure(plan);
     controller.setBack(a.back);
     controller.setDeparture(a.departIso);
+    controller.setReturnByMs(a.returnByMs);
+    controller.setStopDeadlines(a.deadlines);
     a.dwells.forEach((d, i) => controller.setStopDwell(i, d));
     a.pins.forEach((p, i) => controller.setStopPin(i, p));
     waiting.current = { plan, term: a.term };

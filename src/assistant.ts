@@ -52,6 +52,8 @@ export function validateAdventure(
         errors.push(`stops[${i}].dwell_min must be a finite number`);
       if (s.position != null && !POSITIONS.has(s.position))
         errors.push(`stops[${i}].position must be first, middle, or last`);
+      if (s.deadline != null && typeof s.deadline !== "string")
+        errors.push(`stops[${i}].deadline must be a string or null`);
     });
   if (typeof o.round_trip !== "boolean")
     errors.push("round_trip must be a boolean");
@@ -68,6 +70,7 @@ export function validateAdventure(
         type: s.type,
         dwell_min: s.dwell_min,
         position: s.position ?? undefined,
+        deadline: fresh(s.deadline),
       })),
       round_trip: o.round_trip,
       depart_at: fresh(o.depart_at),
@@ -81,12 +84,13 @@ export function applyAdventure(plan: AdventurePlan): {
   term: string;
   dwells: number[];
   pins: (Pin | undefined)[];
+  deadlines: (number | undefined)[];
+  returnByMs?: number;
   back: boolean;
   departIso: string;
 } {
   const d = plan.depart_at ? new Date(plan.depart_at) : null;
-  // position prefixes only matter to the multi-stop optimizer; a single
-  // segment goes through explore, which wouldn't strip them
+  const rb = plan.return_by ? Date.parse(plan.return_by) : NaN;
   const multi = plan.stops.length > 1;
   return {
     term: plan.stops
@@ -97,6 +101,12 @@ export function applyAdventure(plan: AdventurePlan): {
       .join(" + "),
     dwells: plan.stops.map((s) => s.dwell_min),
     pins: plan.stops.map((s) => s.position),
+    deadlines: plan.stops.map((s) => {
+      if (!s.deadline) return undefined;
+      const ms = Date.parse(s.deadline);
+      return Number.isFinite(ms) ? ms : undefined;
+    }),
+    returnByMs: Number.isFinite(rb) ? rb : undefined,
     back: plan.round_trip,
     departIso:
       d && Number.isFinite(d.getTime())
@@ -108,7 +118,16 @@ export function applyAdventure(plan: AdventurePlan): {
 }
 
 export function describeAdventure(plan: AdventurePlan): string {
-  const parts = [plan.stops.map((s) => s.query).join(" → ")];
+  const parts = [
+    plan.stops
+      .map((s) => {
+        const dl = s.deadline ? new Date(s.deadline) : null;
+        return dl && Number.isFinite(dl.getTime())
+          ? `${s.query} (by ${time(dl)})`
+          : s.query;
+      })
+      .join(" → "),
+  ];
   if (plan.round_trip) parts.push("round trip");
   for (const [iso, label] of [
     [plan.depart_at, "leaving"],

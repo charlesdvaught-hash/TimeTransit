@@ -10,6 +10,12 @@ const downUntil = new Map<LiveSource, number>();
 export function sourceDown(s: LiveSource, now = Date.now()) {
   return (downUntil.get(s) ?? 0) > now;
 }
+export function anyLiveSourceDown(now = Date.now()) {
+  for (const until of downUntil.values()) {
+    if (until > now) return true;
+  }
+  return false;
+}
 export function reportSource(s: LiveSource, ok: boolean, now = Date.now()) {
   if (ok) downUntil.delete(s);
   else downUntil.set(s, now + DOWN_MS);

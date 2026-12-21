@@ -10,9 +10,58 @@ import {
 } from "./core";
 import { defaults, walkParams, type Preferences } from "./preferences";
 import { logFeed } from "./reliabilityStore";
+import {
+  backoffMs,
+  isRetryableStatus,
+  retryAfterMs,
+  sleep,
+  timeoutSignal,
+} from "./resilience";
 const cache = new Map<string, unknown>();
 let active = 0;
 const queue: (() => void)[] = [];
+const MAX_RETRIES = 2;
+async function fetchWithRetry(
+  url: string,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const headers =
+    typeof window === "undefined"
+      ? { "User-Agent": "TimeTransit/1.0 (local transit explorer)" }
+      : undefined;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+    const timed = timeoutSignal(10_000, signal);
+    let response: Response;
+    try {
+      response = await fetch(url, { signal: timed.signal, headers });
+    } catch (err) {
+      timed.cleanup();
+      if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+      lastErr = err;
+      if (attempt < MAX_RETRIES) {
+        await sleep(backoffMs(attempt), signal);
+        continue;
+      }
+      throw err;
+    }
+    timed.cleanup();
+    if (
+      !response.ok &&
+      isRetryableStatus(response.status) &&
+      attempt < MAX_RETRIES
+    ) {
+      const wait =
+        retryAfterMs(response.headers?.get?.("Retry-After")) ??
+        backoffMs(attempt);
+      await sleep(wait, signal);
+      continue;
+    }
+    return response;
+  }
+  throw lastErr ?? new Error("Request failed");
+}
 async function json(url: string, signal?: AbortSignal): Promise<any> {
   if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
   if (cache.has(url)) return cache.get(url);
@@ -25,17 +74,7 @@ async function json(url: string, signal?: AbortSignal): Promise<any> {
     else queue.push(run);
   });
   try {
-    if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
-    const response = await fetch(url, {
-      signal,
-      ...(typeof window === "undefined"
-        ? {
-            headers: {
-              "User-Agent": "TimeTransit/1.0 (local transit explorer)",
-            },
-          }
-        : {}),
-    });
+    const response = await fetchWithRetry(url, signal);
     if (!response.ok)
       throw new Error(
         `Service returned ${response.status}: ${(await response.text()).slice(0, 200) || response.statusText}`,

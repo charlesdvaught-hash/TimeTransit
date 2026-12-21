@@ -8,8 +8,10 @@ TimeTransit has three deployable pieces, all optional except the static app:
 | `worker/transit-relay.js` | Cloudflare Worker: key injection, keyless-feed relay, LLM, events, Google Places, KV sync, MOTIS passthrough | Live ETAs outside dev, AI features, events, enrichment, cross-device sync on self-hosted builds |
 | `site/index.js`           | Cloudflare Worker: gated host — Cloudflare Access + static assets + per-user `/api/state`                    | The hosted instance only                                                                        |
 
-None of them is a backend in the classic sense: the app works from static
-hosting alone; each Worker adds integrations on top.
+There is no required paid backend or database: the app runs from static
+hosting alone with `localStorage` and prebuilt indexes, while the optional
+free-tier Workers add upstream resilience (stale-while-error shielding),
+CORS-less/keyed integrations, and cross-device KV sync.
 
 ## The static app (`dist/`)
 

@@ -17,8 +17,19 @@ npx vitest run           # unit tests
 npm run format           # prettier --write . (enforced: npx prettier --check .)
 ```
 
-Verify any change with `npx.cmd tsc -b` + `npx.cmd vitest run` before calling
-it done.
+Verify any change with `npx tsc -b && npx vitest run && npx prettier --check .`
+(use `npm.cmd` / `npx.cmd` on Windows Git Bash) before calling it done.
+
+## Zero-cost dev & prototyping tiers ($0/month)
+
+| Tier   | Setup                                                | What runs locally / remotely                                                                                                 |
+| ------ | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Tier 0 | `npm run dev` (no account, no relay, no keys)        | Public MOTIS/Photon + local Overture/OCTA indexes + `localStorage` + schedule fallback                                       |
+| Tier 1 | `cd worker && npx wrangler dev` + `worker/.dev.vars` | Local relay testing for `/gtfsrt/*`, `/api/arrivals`, `/api/board`, `/api/nearby`, `/events`, stale shielding                |
+| Tier 2 | Cloudflare Free Tier (`npx wrangler deploy`)         | Deployed relay + `TT_STATE_KV` + 5-min cron health probe (~288 writes/day — check KV daily write quota before adding writes) |
+
+Oracle A1 Always-Free OneBusAway (`deploy/oba/README.md`) is optional and only
+needed if Transit API's 1,500 calls/mo cap blocks public launch.
 
 ## Environment variables
 

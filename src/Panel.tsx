@@ -195,7 +195,6 @@ export function Panel({ controller }: { controller: TransitController }) {
     toggleFavorite,
     alerts,
     ridePois,
-    offlineCache,
   } = controller;
   type Snap = "peek" | "half" | "full";
   const SNAPS: Snap[] = ["peek", "half", "full"];
@@ -336,9 +335,19 @@ export function Panel({ controller }: { controller: TransitController }) {
             <WhenPicker value={departure} onChange={setDeparture} />
           )}
         </div>
-        {offlineCache && (
+        {controller.serviceStatus === "offline" && (
           <p className="offline-pill" role="status">
             Offline — cached trip
+          </p>
+        )}
+        {controller.serviceStatus === "schedule-only" && (
+          <p className="offline-pill" role="status">
+            Schedule-only — routing server unavailable
+          </p>
+        )}
+        {controller.serviceStatus === "stale" && (
+          <p className="offline-pill" role="status">
+            Degraded — live feed slow or stale
           </p>
         )}
         {controller.preferences.aiMode === "full" && ( // STAGE-6

@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type * as maplibregl from "maplibre-gl";
 import { type Pin, type Place } from "./core";
 import { nearby } from "./api";
-import { fetchAlerts, type ServiceAlert } from "./gtfsrt"; // WAVE-2
+import { fetchAlerts, feedStale, type ServiceAlert } from "./gtfsrt"; // WAVE-2
+import { anyLiveSourceDown } from "./liveSource";
+import { createBreaker, onBrowserOnline, timeoutSignal } from "./resilience";
+import type { ServiceStatus } from "./contracts";
 import { trySource } from "./liveSource";
 import { loadBasemap, saveBasemap, type Basemap } from "./basemap";
 import { geolocationGranted, useUserPosition } from "./useUserPosition";
@@ -40,6 +43,8 @@ export function useTimeTransit() {
     [dwell, updateDwell] = useState(15),
     [dwells, updateDwells] = useState<number[]>([]),
     [stopPins, updateStopPins] = useState<(Pin | undefined)[]>([]),
+    [stopDeadlines, updateStopDeadlines] = useState<(number | undefined)[]>([]),
+    [returnByMs, updateReturnByMs] = useState<number | undefined>(undefined),
     [pinned, setPinned] = useState<Record<string, Place>>({}),
     [hover, setHover] = useState<Place[]>([]),
     [back, updateBack] = useState(true),
@@ -89,6 +94,22 @@ export function useTimeTransit() {
       next[index] = pin;
       return next;
     });
+  }
+  function setStopDeadlines(next: (number | undefined)[]) {
+    invalidateTrip();
+    updateStopDeadlines(next);
+  }
+  function setStopDeadline(index: number, ms: number | undefined) {
+    invalidateTrip();
+    updateStopDeadlines((previous) => {
+      const next = [...previous];
+      next[index] = ms;
+      return next;
+    });
+  }
+  function setReturnByMs(ms: number | undefined) {
+    invalidateTrip();
+    updateReturnByMs(ms);
   }
   function setDeparture(value: string) {
     invalidateTrip();
@@ -182,8 +203,10 @@ export function useTimeTransit() {
     chain,
     setChain,
     chains,
+    setChains,
     chainWarnings, // STAGE-3
     chainNote,
+    scheduleOnly,
     interpreted,
     setInterpreted,
     liveDepartures,
@@ -201,6 +224,8 @@ export function useTimeTransit() {
     dwell,
     dwells,
     stopPins,
+    stopDeadlines,
+    returnByMs,
     back,
     recordRecent,
     setError,
@@ -254,6 +279,7 @@ export function useTimeTransit() {
     selected,
     liveChoice,
     chain,
+    chains,
     query,
     origin,
     arriveBy,
@@ -261,7 +287,71 @@ export function useTimeTransit() {
     results,
     setResults,
     setSelected,
+    setChain,
+    setChains,
   });
+  const [relayDegraded, setRelayDegraded] = useState(false);
+  useEffect(() => {
+    const relay = import.meta.env.VITE_TRANSIT_RELAY;
+    if (!relay || typeof document === "undefined") return;
+    const breaker = createBreaker();
+    let alive = true;
+    const offOnline = onBrowserOnline(() => {
+      breaker.reset();
+      void poll();
+    });
+    const poll = async () => {
+      if (document.visibilityState !== "visible" || !breaker.allow()) return;
+      const timed = timeoutSignal(5000);
+      try {
+        const r = await fetch(`${relay}/api/health`, { signal: timed.signal });
+        if (!r.ok) {
+          breaker.fail({ unconfigured: r.status === 404 || r.status === 503 });
+          return;
+        }
+        breaker.ok();
+        const data = (await r.json()) as {
+          probe?: {
+            octa_tripupdates?: { ok?: boolean };
+            octa_vehicles?: { ok?: boolean };
+            transitous?: { ok?: boolean };
+          } | null;
+        };
+        const p = data?.probe;
+        if (alive)
+          setRelayDegraded(
+            !!p &&
+              (p.transitous?.ok === false ||
+                p.octa_tripupdates?.ok === false ||
+                p.octa_vehicles?.ok === false),
+          );
+      } catch {
+        breaker.fail();
+      } finally {
+        timed.cleanup();
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible") void poll();
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 5 * 60_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+      offOnline();
+    };
+  }, []);
+  const serviceStatus: ServiceStatus =
+    offlineCache || (typeof navigator !== "undefined" && !navigator.onLine)
+      ? "offline"
+      : scheduleOnly
+        ? "schedule-only"
+        : feedStale() || relayDegraded || anyLiveSourceDown()
+          ? "stale"
+          : "live";
   tripCache.current = { setOfflineCache, restoreCachedPlan };
   // permission already granted (returning user)? start the idle watch
   // at boot without a tap; Safari lacks the query and just skips this.
@@ -379,6 +469,11 @@ export function useTimeTransit() {
     chainNote,
     stopPins,
     setStopPin,
+    stopDeadlines,
+    setStopDeadline,
+    setStopDeadlines,
+    returnByMs,
+    setReturnByMs,
     now,
     setNow,
     originSearch,
@@ -415,6 +510,7 @@ export function useTimeTransit() {
     ridePois,
     setRidePois,
     offlineCache,
+    serviceStatus,
   };
 }
 export type TransitController = ReturnType<typeof useTimeTransit>;

@@ -51,7 +51,8 @@ const PROMPTS = {
     "generic venue kind, 'event' for a happening like a concert, game, " +
     "festival, or show the user wants to attend — put the act or event " +
     "name in query), dwell_min (minutes on site), optional position " +
-    "('first'|'middle'|'last'). Max 4 stops. Set round_trip when the rider " +
+    "('first'|'middle'|'last'), optional deadline (ISO arrival deadline " +
+    "when the stop says 'by 5pm' or 'before 4'). Max 4 stops. Set round_trip when the rider " +
     "should end back at the start. Use depart_at/return_by (ISO times) " +
     "only when the request states them; resolve relative times like " +
     "'back by 6' against the 'Current local time' line when present — " +
@@ -145,8 +146,9 @@ const ADVENTURE_SCHEMA = {
             type: ["string", "null"],
             enum: ["first", "middle", "last", null],
           },
+          deadline: { type: ["string", "null"] },
         },
-        required: ["query", "type", "dwell_min", "position"],
+        required: ["query", "type", "dwell_min", "position", "deadline"],
         additionalProperties: false,
       },
     },
@@ -486,7 +488,9 @@ async function seatgeek(env, lat, lon, q, start, end) {
     `&datetime_local.lte=${encodeURIComponent(end)}` +
     (q ? `&q=${encodeURIComponent(q)}` : "") +
     `&per_page=15&client_id=${env.SEATGEEK_CLIENT_ID}`;
-  const j = await (await fetch(u)).json();
+  const r = await fetch(u);
+  if (!r.ok) throw new Error(`seatgeek ${r.status}`);
+  const j = await r.json();
   return (j.events || [])
     .map((e) => ({
       id: `sg-${e.id}`,
@@ -509,7 +513,9 @@ async function lacity(q, start, end) {
     "https://data.lacity.org/resource/9aw9-mn4p.json?$where=" +
     encodeURIComponent(where) +
     "&$select=title,start,end,lat,long,url,eventcost,eventtype,street,city&$limit=15";
-  const rows = await (await fetch(u)).json();
+  const r = await fetch(u);
+  if (!r.ok) throw new Error(`lacity ${r.status}`);
+  const rows = await r.json();
   return (Array.isArray(rows) ? rows : []).map((r) => ({
     id: `la-${r.start}-${r.title?.slice(0, 24)}`,
     title: stripHtml(r.title),
@@ -532,7 +538,9 @@ async function santamonica(q, start, end) {
   const u =
     "https://data.santamonica.gov/api/3/action/datastore_search_sql?sql=" +
     encodeURIComponent(sql);
-  const j = await (await fetch(u)).json();
+  const r = await fetch(u);
+  if (!r.ok) throw new Error(`santamonica ${r.status}`);
+  const j = await r.json();
   return (j.result?.records || [])
     .map((r) => {
       const m = /\((-?\d+\.\d+),\s*(-?\d+\.\d+)\)/.exec(r.address || "");
@@ -561,6 +569,7 @@ async function mobilizon(lat, lon, q, start, end) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(gql),
   });
+  if (!r.ok) throw new Error(`mobilizon ${r.status}`);
   const els = (await r.json()).data?.searchEvents?.elements || [];
   return els
     .map((e) => {
@@ -724,22 +733,62 @@ async function events(env, cors, url, ip) {
     end =
       url.searchParams.get("end") ||
       new Date(now + 14 * 864e5).toISOString().slice(0, 19);
-  const jobs = [
-    ["seatgeek", seatgeek(env, lat, lon, q, start, end)],
-    ["lacity", lacity(q, start, end)],
-    ["santamonica", santamonica(q, start, end)],
-    ["mobilizon", mobilizon(lat, lon, q, start, end)],
-    ["eventbrite", eventbrite(env, q, start, end)],
-  ];
-  const settled = await Promise.allSettled(jobs.map(([, j]) => j));
-  const sources = jobs.map(([n], i) =>
-    settled[i].status === "fulfilled" ? n : `${n}:down`,
+  const cacheKey = `events:${lat.toFixed(2)}:${lon.toFixed(2)}:${q.toLowerCase()}:${start.slice(0, 10)}:${end.slice(0, 10)}`;
+  let cached;
+  try {
+    cached = await cachedJson(cacheKey, 15 * 60_000, 6 * 3600_000, async () => {
+      const jobs = [
+        ...(env.SEATGEEK_CLIENT_ID
+          ? [["seatgeek", seatgeek(env, lat, lon, q, start, end)]]
+          : []),
+        ["lacity", lacity(q, start, end)],
+        ["santamonica", santamonica(q, start, end)],
+        ["mobilizon", mobilizon(lat, lon, q, start, end)],
+        ...(env.EVENTBRITE_API_KEY
+          ? [["eventbrite", eventbrite(env, q, start, end)]]
+          : []),
+      ];
+      const settled = await Promise.allSettled(jobs.map(([, j]) => j));
+      const sources = jobs.map(([n], i) =>
+        settled[i].status === "fulfilled" ? n : `${n}:down`,
+      );
+      if (settled.every((s) => s.status === "rejected"))
+        throw new Error("all event sources down");
+      const list = settled
+        .flatMap((s) => (s.status === "fulfilled" ? s.value : []))
+        .sort((a, b) => (a.start < b.start ? -1 : 1))
+        .slice(0, 40);
+      return { events: list, sources };
+    });
+  } catch {
+    cached = {
+      data: {
+        events: [],
+        sources: [
+          "seatgeek:down",
+          "lacity:down",
+          "santamonica:down",
+          "mobilizon:down",
+          "eventbrite:down",
+        ],
+      },
+      stale: false,
+      age: 0,
+    };
+  }
+  return Response.json(
+    {
+      ...cached.data,
+      ...(cached.stale ? { stale: true, ageMs: Math.round(cached.age) } : {}),
+    },
+    {
+      headers: {
+        ...cors,
+        "x-feed-stale": cached.stale ? "1" : "0",
+        "x-feed-age-ms": String(Math.round(cached.age)),
+      },
+    },
   );
-  const list = settled
-    .flatMap((s) => (s.status === "fulfilled" ? s.value : []))
-    .sort((a, b) => (a.start < b.start ? -1 : 1))
-    .slice(0, 40);
-  return Response.json({ events: list, sources }, { headers: cors });
 }
 
 // ---- Wave-3: feed resilience + OBA-shaped arrivals + watchdog ----
@@ -825,6 +874,34 @@ function arrivalsForStop(buf, stopId) {
 // upstream failures serve the last good copy instead of erroring. This is
 // the resilience layer — an api.octa.net 522 becomes invisible.
 const FEED_TTL_MS = 30_000;
+async function cachedJson(name, freshTtlMs, maxStaleMs, load) {
+  const cache = caches.default;
+  const key = new Request(
+    `https://json-cache.internal/${encodeURIComponent(name)}`,
+  );
+  const hit = await cache.match(key);
+  const hitAge = hit
+    ? Date.now() - Number(hit.headers.get("x-stored-at") || 0)
+    : 0;
+  if (hit && hitAge < freshTtlMs)
+    return { data: await hit.json(), stale: false, age: hitAge };
+  try {
+    const data = await load();
+    const stored = new Response(JSON.stringify(data), {
+      headers: {
+        "content-type": "application/json",
+        "cache-control": `public, max-age=${Math.ceil(maxStaleMs / 1000)}`,
+        "x-stored-at": String(Date.now()),
+      },
+    });
+    await cache.put(key, stored);
+    return { data, stale: false, age: 0 };
+  } catch (e) {
+    if (hit && hitAge < maxStaleMs)
+      return { data: await hit.json(), stale: true, age: hitAge };
+    throw e;
+  }
+}
 async function cachedFeed(name) {
   const cache = caches.default;
   const key = new Request(`https://feed-cache.internal/${name}`);
@@ -1086,50 +1163,77 @@ async function board(cors, request, ip) {
       { error: "bookmarks must be an array of at most 4 {id,label,lat,lon}" },
       { status: 400, headers: cors },
     );
-  const now = new Date().toISOString();
-  const results = await Promise.allSettled(
-    marks.map(async (m) => {
-      const p = new URLSearchParams({
-        fromPlace: `${body.origin.lat},${body.origin.lon}`,
-        toPlace: `${m.lat},${m.lon}`,
-        time: now,
-        arriveBy: "false",
-        numItineraries: "3",
-      });
-      const r = await fetch(`${MOTIS}/api/v1/plan?${p}`, {
-        headers: MOTIS_HEADERS,
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!r.ok) throw new Error(`motis ${r.status}`);
-      const data = await r.json();
-      const best = [...(data.itineraries || []), ...(data.direct || [])]
-        .filter((i) => isStr(i.startTime) && isStr(i.endTime))
-        .sort((a, b) => (a.endTime < b.endTime ? -1 : 1))[0];
-      if (!best) return null;
-      const summary = (best.legs || [])
-        .map((l) => l.routeShortName || l.headsign || l.mode)
-        .filter(Boolean)
-        .join(" → ");
+  const markSig = marks
+    .map((m) => `${m.id}:${m.lat.toFixed(4)},${m.lon.toFixed(4)}`)
+    .join("|");
+  const cacheKey = `board:${body.origin.lat.toFixed(3)},${body.origin.lon.toFixed(3)}:${markSig}`;
+  let cached;
+  try {
+    cached = await cachedJson(cacheKey, 45_000, 10 * 60_000, async () => {
+      const now = new Date().toISOString();
+      const results = await Promise.allSettled(
+        marks.map(async (m) => {
+          const p = new URLSearchParams({
+            fromPlace: `${body.origin.lat},${body.origin.lon}`,
+            toPlace: `${m.lat},${m.lon}`,
+            time: now,
+            arriveBy: "false",
+            numItineraries: "3",
+          });
+          const r = await fetch(`${MOTIS}/api/v1/plan?${p}`, {
+            headers: MOTIS_HEADERS,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!r.ok) throw new Error(`motis ${r.status}`);
+          const data = await r.json();
+          const best = [...(data.itineraries || []), ...(data.direct || [])]
+            .filter((i) => isStr(i.startTime) && isStr(i.endTime))
+            .sort((a, b) => (a.endTime < b.endTime ? -1 : 1))[0];
+          if (!best) return null;
+          const summary = (best.legs || [])
+            .map((l) => l.routeShortName || l.headsign || l.mode)
+            .filter(Boolean)
+            .join(" → ");
+          return {
+            id: m.id,
+            label: typeof m.label === "string" ? m.label : "",
+            departISO: best.startTime,
+            arriveISO: best.endTime,
+            durationMin: isNum(best.duration)
+              ? Math.round(best.duration / 60)
+              : Math.round(
+                  (Date.parse(best.endTime) - Date.parse(best.startTime)) /
+                    60000,
+                ),
+            summary,
+          };
+        }),
+      );
+      if (marks.length && results.every((r) => r.status === "rejected"))
+        throw new Error("motis board failed");
       return {
-        id: m.id,
-        label: typeof m.label === "string" ? m.label : "",
-        departISO: best.startTime,
-        arriveISO: best.endTime,
-        durationMin: isNum(best.duration)
-          ? Math.round(best.duration / 60)
-          : Math.round(
-              (Date.parse(best.endTime) - Date.parse(best.startTime)) / 60000,
-            ),
-        summary,
+        board: results.map((r) => (r.status === "fulfilled" ? r.value : null)),
+        sources: ["motis"],
       };
-    }),
-  );
+    });
+  } catch (e) {
+    return Response.json(
+      { error: `upstream request failed (${e.message})` },
+      { status: 502, headers: cors },
+    );
+  }
   return Response.json(
     {
-      board: results.map((r) => (r.status === "fulfilled" ? r.value : null)),
-      sources: ["motis"],
+      ...cached.data,
+      ...(cached.stale ? { stale: true, ageMs: Math.round(cached.age) } : {}),
     },
-    { headers: cors },
+    {
+      headers: {
+        ...cors,
+        "x-feed-stale": cached.stale ? "1" : "0",
+        "x-feed-age-ms": String(Math.round(cached.age)),
+      },
+    },
   );
 }
 
@@ -1160,67 +1264,81 @@ async function nearbyStops(cors, url, ip) {
     min: `${lat - dlat},${lon - dlon}`,
     max: `${lat + dlat},${lon + dlon}`,
   });
-  let stops;
+  const cacheKey = `nearby:${lat.toFixed(3)}:${lon.toFixed(3)}:${Math.round(radius)}`;
+  let cached;
   try {
-    const r = await fetch(`${MOTIS}/api/v1/map/stops?${p}`, {
-      headers: MOTIS_HEADERS,
-      signal: AbortSignal.timeout(8000),
+    cached = await cachedJson(cacheKey, 45_000, 10 * 60_000, async () => {
+      const r = await fetch(`${MOTIS}/api/v1/map/stops?${p}`, {
+        headers: MOTIS_HEADERS,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) throw new Error(`motis ${r.status}`);
+      const stops = await r.json();
+      const dist2 = (s) => {
+        const dy = (s.lat - lat) * 111320,
+          dx = (s.lon - lon) * 111320 * Math.cos((lat * Math.PI) / 180);
+        return dx * dx + dy * dy;
+      };
+      const top = (Array.isArray(stops) ? stops : [])
+        .filter((s) => isObj(s) && s.stopId && isNum(s.lat) && isNum(s.lon))
+        .sort((a, b) => dist2(a) - dist2(b))
+        .slice(0, 6);
+      const now = new Date().toISOString();
+      const deps = await Promise.allSettled(
+        top.map(async (s) => {
+          const q = new URLSearchParams({
+            stopId: s.stopId,
+            time: now,
+            n: "4",
+            arriveBy: "false",
+          });
+          const res = await fetch(`${MOTIS}/api/v1/stoptimes?${q}`, {
+            headers: MOTIS_HEADERS,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!res.ok) return [];
+          const data = await res.json();
+          return (data.stopTimes || [])
+            .filter((t) => isStr(t?.place?.departure))
+            .sort((a, b) => (a.place.departure < b.place.departure ? -1 : 1))
+            .slice(0, 3)
+            .map((t) => ({
+              routeName:
+                t.routeShortName || t.displayName || t.agencyName || "",
+              headsign: typeof t.headsign === "string" ? t.headsign : "",
+              departISO: t.place.departure,
+              realtime: !!t.realTime,
+            }));
+        }),
+      );
+      return {
+        stops: top.map((s, i) => ({
+          id: s.stopId,
+          name: s.name || "",
+          lat: s.lat,
+          lon: s.lon,
+          departures: deps[i].status === "fulfilled" ? deps[i].value : [],
+        })),
+      };
     });
-    if (!r.ok) throw new Error(`motis ${r.status}`);
-    stops = await r.json();
   } catch (e) {
     return Response.json(
       { error: `upstream request failed (${e.message})` },
       { status: 502, headers: cors },
     );
   }
-  const dist2 = (s) => {
-    const dy = (s.lat - lat) * 111320,
-      dx = (s.lon - lon) * 111320 * Math.cos((lat * Math.PI) / 180);
-    return dx * dx + dy * dy;
-  };
-  const top = (Array.isArray(stops) ? stops : [])
-    .filter((s) => isObj(s) && s.stopId && isNum(s.lat) && isNum(s.lon))
-    .sort((a, b) => dist2(a) - dist2(b))
-    .slice(0, 6);
-  const now = new Date().toISOString();
-  const deps = await Promise.allSettled(
-    top.map(async (s) => {
-      const q = new URLSearchParams({
-        stopId: s.stopId,
-        time: now,
-        n: "4",
-        arriveBy: "false",
-      });
-      const r = await fetch(`${MOTIS}/api/v1/stoptimes?${q}`, {
-        headers: MOTIS_HEADERS,
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!r.ok) return [];
-      const data = await r.json();
-      return (data.stopTimes || [])
-        .filter((t) => isStr(t?.place?.departure))
-        .sort((a, b) => (a.place.departure < b.place.departure ? -1 : 1))
-        .slice(0, 3)
-        .map((t) => ({
-          routeName: t.routeShortName || t.displayName || t.agencyName || "",
-          headsign: typeof t.headsign === "string" ? t.headsign : "",
-          departISO: t.place.departure,
-          realtime: !!t.realTime,
-        }));
-    }),
-  );
   return Response.json(
     {
-      stops: top.map((s, i) => ({
-        id: s.stopId,
-        name: s.name || "",
-        lat: s.lat,
-        lon: s.lon,
-        departures: deps[i].status === "fulfilled" ? deps[i].value : [],
-      })),
+      ...cached.data,
+      ...(cached.stale ? { stale: true, ageMs: Math.round(cached.age) } : {}),
     },
-    { headers: cors },
+    {
+      headers: {
+        ...cors,
+        "x-feed-stale": cached.stale ? "1" : "0",
+        "x-feed-age-ms": String(Math.round(cached.age)),
+      },
+    },
   );
 }
 
