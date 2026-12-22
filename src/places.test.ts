@@ -50,6 +50,33 @@ describe("searchPlaces", () => {
     const { searchPlaces } = await import("./places");
     expect(searchPlaces("partners", ORIGIN)).toEqual([]);
   });
+  it("handles typos, transpositions, accents, joined words, multi-word intersections, and addresses", async () => {
+    const extra = [
+      ...ROWS,
+      { n: "Starbucks", k: "coffee shop", la: 33.836, lo: -117.914 },
+      { n: "Trader Joe's", k: "grocery store", la: 33.837, lo: -117.915 },
+      { n: "Café Verde", k: "coffee shop", la: 33.838, lo: -117.916 },
+      { n: "Best Buy", k: "electronics store", la: 33.839, lo: -117.917 },
+      { n: "Target", k: "department store", la: 33.84, lo: -117.918 },
+    ];
+    const { searchPlaces } = await mod(extra);
+    expect(searchPlaces("partnrs", ORIGIN)[0]?.name).toBe(
+      "Partners Federal Credit Union",
+    );
+    expect(searchPlaces("partnrs federal", ORIGIN)[0]?.name).toBe(
+      "Partners Federal Credit Union",
+    );
+    expect(searchPlaces("starbcuks", ORIGIN)[0]?.name).toBe("Starbucks");
+    expect(searchPlaces("taregt", ORIGIN)[0]?.name).toBe("Target");
+    expect(searchPlaces("traderjoes", ORIGIN)[0]?.name).toBe("Trader Joe's");
+    expect(searchPlaces("cafe verde", ORIGIN)[0]?.name).toBe("Café Verde");
+    // Must not stop on "best" and lose "coffee" matches
+    expect(searchPlaces("best coffee", ORIGIN).map((h) => h.name)).toContain(
+      "Starbucks",
+    );
+    // Address fallback when name & kind don't match
+    expect(searchPlaces("katella", ORIGIN)[0]?.address).toContain("Katella");
+  });
 });
 
 // STAGE-4

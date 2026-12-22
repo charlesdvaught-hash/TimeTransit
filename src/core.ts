@@ -133,15 +133,24 @@ const searchStopwords = new Set([
   "places",
 ]);
 export function editDistance(a: string, b: string) {
+  let prev2: number[] | null = null;
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const curr = [i];
-    for (let j = 1; j <= b.length; j++)
-      curr[j] = Math.min(
-        prev[j] + 1,
-        curr[j - 1] + 1,
-        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let v = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (
+        prev2 &&
+        i > 1 &&
+        j > 1 &&
+        a[i - 1] === b[j - 2] &&
+        a[i - 2] === b[j - 1]
+      )
+        v = Math.min(v, prev2[j - 2] + 1);
+      curr[j] = v;
+    }
+    prev2 = prev;
     prev = curr;
   }
   return prev[b.length];
@@ -149,7 +158,7 @@ export function editDistance(a: string, b: string) {
 function synonymTags(word: string): string[] {
   const exact = synonyms[word];
   if (exact) return Array.isArray(exact) ? exact : [exact];
-  const tolerance = word.length >= 8 ? 2 : word.length >= 5 ? 1 : 0;
+  const tolerance = word.length >= 7 ? 2 : word.length >= 5 ? 1 : 0;
   if (!tolerance) return [];
   let best: string[] = [],
     dist = Infinity;
@@ -189,6 +198,11 @@ export function suggestCategories(query: string) {
   for (const [word, tag] of Object.entries(synonyms))
     if (word.startsWith(q) || q.startsWith(word))
       (Array.isArray(tag) ? tag : [tag]).forEach((t) => tags.add(t));
+  // Fuzzy fallback so typos like "groery", "pahrmacy", or "coffie" still
+  // surface their category row in autocomplete.
+  if (!tags.size) {
+    for (const t of matchCategory(q)) tags.add(t);
+  }
   return Object.keys(categories).filter((label) => {
     const name = label.toLowerCase();
     return (
