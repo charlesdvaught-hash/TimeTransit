@@ -221,17 +221,24 @@ let alertCache: { at: number; data: ServiceAlert[] } | null = null;
 // last-good copy through an upstream outage. Stale data widens risk —
 // see transferRisk.ts's elevation rule — rather than fabricating delay.
 let lastStale = false;
+let lastStaleAgeMs = 0;
 export const feedStale = () => lastStale;
+export const feedStaleAgeMs = () => lastStaleAgeMs;
 
 const base = import.meta.env.VITE_TRANSIT_RELAY
   ? `${import.meta.env.VITE_TRANSIT_RELAY}/gtfsrt`
   : "/gtfsrt";
+const recordStale = (r: Response) => {
+  lastStale = r.headers.get("x-feed-stale") === "1";
+  const age = Number(r.headers.get("x-feed-age-ms") || 0);
+  lastStaleAgeMs = Number.isFinite(age) && age > 0 ? age : 0;
+};
 export async function fetchTripDelays(
   signal?: AbortSignal,
 ): Promise<TripDelays> {
   const r = await fetch(`${base}/tripupdates`, { signal });
   if (!r.ok) throw new Error(`GTFS-RT ${r.status}`);
-  lastStale = r.headers.get("x-feed-stale") === "1";
+  recordStale(r);
   return decodeTripUpdates(new Uint8Array(await r.arrayBuffer()));
 }
 
@@ -240,6 +247,7 @@ export async function fetchVehiclePositions(
 ): Promise<Map<string, VehiclePos>> {
   const r = await fetch(`${base}/VehiclePositions`, { signal });
   if (!r.ok) throw new Error(`GTFS-RT ${r.status}`);
+  recordStale(r);
   return decodeVehiclePositions(new Uint8Array(await r.arrayBuffer()));
 }
 

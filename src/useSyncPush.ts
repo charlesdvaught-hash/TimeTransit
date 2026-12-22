@@ -1,14 +1,15 @@
-// WAVE-2: worker sync — last-write-wins on the whole blob. localStorage
-// is the source of truth; a newer remote blob is adopted wholesale.
-// The three mirrored slices live in their owner hooks; the orchestrator
-// re-links them here every render so pushSync always reads the latest.
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import {
   writeBookmarks,
   writeFavoriteLines,
   writeRecentSearches,
 } from "./storage";
-import { syncConfigured, syncState, type SyncState } from "./syncClient";
+import {
+  isSyncDirty,
+  syncConfigured,
+  syncState,
+  type SyncState,
+} from "./syncClient";
 import type { FavoriteLine, RecentSearch, SavedPlace } from "./contracts";
 export type SyncPatch = Partial<
   Pick<SyncState, "bookmarks" | "favoriteLines" | "recentSearches">
@@ -34,7 +35,7 @@ export function useSyncPush() {
       updatedAt: Date.now(),
     };
     syncState(local).then((merged) => {
-      if (!merged || merged.updatedAt <= local.updatedAt) return;
+      if (!merged) return;
       const current = linked.current;
       if (!current) return;
       current.setBookmarks(merged.bookmarks);
@@ -45,6 +46,24 @@ export function useSyncPush() {
       writeRecentSearches(merged.recentSearches);
     });
   }
+  useEffect(() => {
+    const flush = () => {
+      if (isSyncDirty()) pushSync();
+    };
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) flush();
+    };
+    if (typeof window !== "undefined") window.addEventListener("online", flush);
+    if (typeof document !== "undefined")
+      document.addEventListener("visibilitychange", onVis);
+    return () => {
+      if (typeof window !== "undefined")
+        window.removeEventListener("online", flush);
+      if (typeof document !== "undefined")
+        document.removeEventListener("visibilitychange", onVis);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- listeners read linked ref
+  }, []);
   function link(state: SyncLink) {
     linked.current = state;
   }

@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseQuery, shouldParse, toTerm, validateParse } from "./semantic";
+import {
+  parseQuery,
+  resetLlmBreaker,
+  shouldParse,
+  toTerm,
+  validateParse,
+} from "./semantic";
 import type { SemanticParseResult } from "./contracts";
 
 const valid: SemanticParseResult = {
@@ -90,6 +96,7 @@ describe("toTerm", () => {
 describe("parseQuery", () => {
   const term = "take me to partners federal credit union please";
   beforeEach(() => {
+    resetLlmBreaker();
     vi.stubEnv("VITE_TRANSIT_RELAY", "https://relay.test");
   });
   afterEach(() => {
@@ -141,6 +148,7 @@ describe("parseQuery", () => {
       .mockResolvedValue(llmResponse({ error: "x" }, 502));
     expect(await parseQuery("gateway blows up here")).toBeNull();
     expect(spy).toHaveBeenCalledTimes(1);
+    resetLlmBreaker();
     spy.mockClear().mockRejectedValue(new TypeError("offline"));
     expect(await parseQuery("network goes down here")).toBeNull();
     expect(spy).toHaveBeenCalledTimes(1);

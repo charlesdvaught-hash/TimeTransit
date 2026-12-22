@@ -80,7 +80,10 @@ Visitors do not need to supply their own API credentials. Optional features depe
 
 ## Running from source
 
-The repository contains the application source code, build scripts, and supporting Cloudflare Worker code.
+The repository contains the application source code, build scripts, and
+optional free-tier Cloudflare Worker code (a local-first hybrid: static PWA +
+`localStorage` + prebuilt indexes, with zero required paid backend or database
+for prototyping).
 
 Cloning it gives you the project, not access to the hosted deployment or its private configuration. Cloudflare Access permissions, Worker secrets, KV storage, and provider credentials must be configured independently when setting up your own deployment.
 

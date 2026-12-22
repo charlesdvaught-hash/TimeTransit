@@ -1,9 +1,12 @@
-// WAVE-2: offline journey snapshot — the displayed journey (results list
-// + top pick) is written to localStorage so an offline relaunch can
-// restore it instead of showing an empty list.
 import { useEffect, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import type { Itinerary, Place, Result, TripChain } from "./core";
+import type {
+  Itinerary,
+  KeystoneRoute,
+  Place,
+  Result,
+  TripChain,
+} from "./core";
 import { readCachedPlan, writeCachedPlan } from "./storage";
 import type { CachedPlan } from "./contracts";
 export const offline = () =>
@@ -12,6 +15,7 @@ export function useTripCache({
   selected,
   liveChoice,
   chain,
+  chains,
   query,
   origin,
   arriveBy,
@@ -19,10 +23,13 @@ export function useTripCache({
   results,
   setResults,
   setSelected,
+  setChain,
+  setChains,
 }: {
   selected: Result | null;
   liveChoice: { trip: Itinerary } | null;
   chain: TripChain | null;
+  chains: KeystoneRoute[];
   query: string;
   origin: Place;
   arriveBy: boolean;
@@ -30,13 +37,27 @@ export function useTripCache({
   results: Result[];
   setResults: Dispatch<SetStateAction<Result[]>>;
   setSelected: Dispatch<SetStateAction<Result | null>>;
+  setChain: Dispatch<SetStateAction<TripChain | null>>;
+  setChains: Dispatch<SetStateAction<KeystoneRoute[]>>;
 }) {
   const [offlineCache, setOfflineCache] = useState<CachedPlan | null>(null);
   const trip = liveChoice?.trip ?? selected?.trip ?? null;
   function restoreCachedPlan() {
     const cached = readCachedPlan();
-    const rows = (cached?.results ?? []) as Result[];
-    if (!cached || !rows.length) return false;
+    if (!cached) return false;
+    const savedChain = cached.chain as TripChain | undefined;
+    if (savedChain?.visits?.length) {
+      setResults([]);
+      setSelected(null);
+      setChain(savedChain);
+      setChains((cached.chains as KeystoneRoute[] | undefined) ?? []);
+      setOfflineCache(cached);
+      return true;
+    }
+    const rows = (cached.results ?? []) as Result[];
+    if (!rows.length) return false;
+    setChain(null);
+    setChains([]);
     setResults(rows);
     setSelected(rows[0]);
     setOfflineCache(cached);
@@ -46,10 +67,21 @@ export function useTripCache({
     if (offline()) restoreCachedPlan();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- boot-only
   }, []);
-  // WAVE-2: snapshot the displayed journey so an offline relaunch can
-  // restore it (the last results list + its top pick)
   useEffect(() => {
-    if (!selected || !trip || chain) return;
+    if (chain) {
+      writeCachedPlan({
+        savedAt: Date.now(),
+        query,
+        origin: { lat: origin.lat, lon: origin.lon, name: origin.name },
+        mode: arriveBy ? "arrive" : "depart",
+        targetTime: departure ? Date.parse(departure) : undefined,
+        results: [],
+        chain,
+        chains,
+      });
+      return;
+    }
+    if (!selected || !trip) return;
     writeCachedPlan({
       savedAt: Date.now(),
       query,
@@ -58,6 +90,6 @@ export function useTripCache({
       targetTime: departure ? Date.parse(departure) : undefined,
       results: results.length ? results : [{ place: selected.place, trip }],
     });
-  }, [selected, trip]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selected, trip, chain, chains]); // eslint-disable-line react-hooks/exhaustive-deps
   return { offlineCache, setOfflineCache, restoreCachedPlan };
 }

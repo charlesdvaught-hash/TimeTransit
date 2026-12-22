@@ -52,6 +52,7 @@ export type FavoriteLine = {
   shortName: string;
   color?: string;
 };
+export type ServiceStatus = "live" | "stale" | "schedule-only" | "offline";
 export type CachedPlan = {
   savedAt: number;
   query: string;
@@ -59,6 +60,8 @@ export type CachedPlan = {
   mode: "depart" | "arrive";
   targetTime?: number;
   results: unknown[];
+  chain?: unknown;
+  chains?: unknown[];
   alerts?: unknown[];
 };
 export type GpsFollowMode = "free" | "center" | "heading";
@@ -108,6 +111,7 @@ export type AdventurePlan = {
     type: "anchor" | "category" | "event";
     dwell_min: number;
     position?: "first" | "middle" | "last";
+    deadline?: string;
   }[];
   round_trip: boolean;
   depart_at?: string;

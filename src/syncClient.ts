@@ -1,8 +1,10 @@
-// W1: thin client for the relay's /api/* routes — KV state sync, bookmark
-// boarding times, and nearby departures. Every failure path returns null/[]
-// so an unreachable or unconfigured worker degrades quietly (same pattern as
-// events.ts). Config lives in localStorage via readWorkerSync/writeWorkerSync.
-import { readWorkerSync, writeWorkerSync } from "./storage";
+import {
+  readStored,
+  readWorkerSync,
+  writeStored,
+  writeWorkerSync,
+} from "./storage";
+import { createBreaker, onBrowserOnline, timeoutSignal } from "./resilience";
 import type { FavoriteLine, RecentSearch, SavedPlace } from "./contracts";
 
 export type SyncState = {
@@ -34,41 +36,88 @@ export type NearbyStop = {
   departures: NearbyDeparture[];
 };
 
-// Flips false for the session on any 5xx from the configured worker —
-// mirrors events.ts' eventsEnabled so a dead relay stops being polled.
+const DIRTY_KEY = "tt_sync_dirty_v1";
+const breaker = createBreaker();
 export let syncEnabled = true;
+const refreshFlag = () => {
+  syncEnabled = breaker.allow();
+  return syncEnabled;
+};
+onBrowserOnline(() => {
+  breaker.reset();
+  refreshFlag();
+});
+export function resetSyncBreaker() {
+  breaker.reset();
+  refreshFlag();
+}
 
 export const loadSync = () => readWorkerSync();
 export const saveSync = (v: { url: string; token: string }) =>
   writeWorkerSync(v);
+export const isSyncDirty = () =>
+  readStored<boolean>(
+    DIRTY_KEY,
+    false,
+    (v): v is boolean => typeof v === "boolean",
+  );
+export const setSyncDirty = (dirty: boolean) => writeStored(DIRTY_KEY, dirty);
 
 function config() {
   const { url, token } = readWorkerSync();
   if (url && token) return { url: url.replace(/\/+$/, ""), token };
-  // On the gated Cloudflare site, same-origin /api/state is keyed by the
-  // Access-verified email — sync auto-configures, no manual setup.
-  if (location.hostname === "timetransit-site.charlesdvaught-34c.workers.dev")
+  if (
+    typeof location !== "undefined" &&
+    location.hostname === "timetransit-site.charlesdvaught-34c.workers.dev"
+  )
     return { url: location.origin, token: "" };
   return null;
 }
 export const syncConfigured = () => !!config();
 
-async function req(path: string, init: RequestInit): Promise<Response | null> {
+function unconfigured503(status: number, body: string) {
+  return status === 503 && /not configured|TT_SYNC_TOKEN|secret/i.test(body);
+}
+
+async function req(
+  path: string,
+  init: RequestInit,
+  opts: { bypassBreaker?: boolean } = {},
+): Promise<Response | null> {
   const c = config();
-  if (!c || !syncEnabled) return null;
+  if (!c) return null;
+  if (!opts.bypassBreaker && !refreshFlag()) return null;
+  const { signal, cleanup } = timeoutSignal(10_000, init.signal ?? undefined);
   try {
     const r = await fetch(`${c.url}${path}`, {
       ...init,
-      signal: init.signal ?? AbortSignal.timeout(10000),
+      signal,
       headers: {
         ...(init.headers as Record<string, string>),
         Authorization: `Bearer ${c.token}`,
       },
     });
-    if (r.status >= 500) syncEnabled = false;
-    return r.ok ? r : null;
-  } catch {
+    if (r.status >= 500) {
+      const text = await r
+        .clone()
+        .text()
+        .catch(() => "");
+      breaker.fail({ unconfigured: unconfigured503(r.status, text) });
+      refreshFlag();
+      return null;
+    }
+    if (r.ok) {
+      breaker.ok();
+      refreshFlag();
+      return r;
+    }
     return null;
+  } catch {
+    breaker.fail();
+    refreshFlag();
+    return null;
+  } finally {
+    cleanup();
   }
 }
 
@@ -84,41 +133,85 @@ function validState(v: unknown): v is SyncState {
   );
 }
 
-// GET /api/state, merge last-write-wins on updatedAt, PUT the winner back.
-// Returns the merged state, or null if the worker can't be reached or the
-// write-back fails.
+export function mergeSyncState(local: SyncState, remote: SyncState): SyncState {
+  const marks = new Map<string, SavedPlace>();
+  for (const m of [...remote.bookmarks, ...local.bookmarks]) {
+    const prev = marks.get(m.id);
+    if (!prev || m.updatedAt >= prev.updatedAt) marks.set(m.id, m);
+  }
+  const favs = new Map<string, FavoriteLine>();
+  for (const f of [...remote.favoriteLines, ...local.favoriteLines])
+    favs.set(f.routeId, f);
+  const recs = new Map<string, RecentSearch>();
+  for (const r of [...remote.recentSearches, ...local.recentSearches]) {
+    const prev = recs.get(r.id);
+    if (!prev || r.ts >= prev.ts) recs.set(r.id, r);
+  }
+  return {
+    bookmarks: [...marks.values()]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 4),
+    favoriteLines: [...favs.values()].slice(0, 32),
+    recentSearches: [...recs.values()].sort((a, b) => b.ts - a.ts).slice(0, 8),
+    updatedAt: Math.max(local.updatedAt, remote.updatedAt),
+  };
+}
+
+let flushing = false;
 export async function syncState(local: SyncState): Promise<SyncState | null> {
-  const r = await req("/api/state", { method: "GET" });
-  if (!r) return null;
-  let remote: SyncState;
-  try {
-    const j: unknown = await r.json();
-    if (!validState(j)) return null;
-    remote = j;
-  } catch {
+  if (flushing) {
+    setSyncDirty(true);
     return null;
   }
-  const merged = remote.updatedAt >= local.updatedAt ? remote : local;
-  const put = await req("/api/state", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(merged),
-  });
-  if (!put) return null;
+  flushing = true;
   try {
-    const j: unknown = await put.json();
-    return validState(j) ? j : merged;
-  } catch {
-    return merged;
+    const r = await req("/api/state", { method: "GET" });
+    if (!r) {
+      setSyncDirty(true);
+      return null;
+    }
+    let remote: SyncState;
+    try {
+      const j: unknown = await r.json();
+      if (!validState(j)) {
+        setSyncDirty(true);
+        return null;
+      }
+      remote = j;
+    } catch {
+      setSyncDirty(true);
+      return null;
+    }
+    const merged = mergeSyncState(local, remote);
+    const put = await req("/api/state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(merged),
+    });
+    if (!put) {
+      setSyncDirty(true);
+      return null;
+    }
+    setSyncDirty(false);
+    try {
+      const j: unknown = await put.json();
+      return validState(j) ? j : merged;
+    } catch {
+      return merged;
+    }
+  } finally {
+    flushing = false;
   }
 }
 
-// POST /api/board → earliest-arriving option per bookmark, or null on any
-// failure. Per-bookmark holes are null entries in the board array.
 export async function boardFetch(
   origin: { lat: number; lon: number },
   bookmarks: BoardBookmark[],
-): Promise<{ board: (BoardEntry | null)[]; sources: string[] } | null> {
+): Promise<{
+  board: (BoardEntry | null)[];
+  sources: string[];
+  stale?: boolean;
+} | null> {
   const r = await req("/api/board", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -127,13 +220,18 @@ export async function boardFetch(
   if (!r) return null;
   try {
     const j = await r.json();
-    return j && Array.isArray(j.board) ? j : null;
+    if (!j || !Array.isArray(j.board)) return null;
+    return {
+      ...j,
+      ...(r.headers.get("x-feed-stale") === "1" || j.stale
+        ? { stale: true }
+        : {}),
+    };
   } catch {
     return null;
   }
 }
 
-// GET /api/nearby → nearest stops + departures, [] on any failure.
 export async function nearbyFetch(
   lat: number,
   lon: number,

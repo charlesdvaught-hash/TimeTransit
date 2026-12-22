@@ -133,15 +133,24 @@ const searchStopwords = new Set([
   "places",
 ]);
 export function editDistance(a: string, b: string) {
+  let prev2: number[] | null = null;
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
   for (let i = 1; i <= a.length; i++) {
     const curr = [i];
-    for (let j = 1; j <= b.length; j++)
-      curr[j] = Math.min(
-        prev[j] + 1,
-        curr[j - 1] + 1,
-        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let v = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (
+        prev2 &&
+        i > 1 &&
+        j > 1 &&
+        a[i - 1] === b[j - 2] &&
+        a[i - 2] === b[j - 1]
+      )
+        v = Math.min(v, prev2[j - 2] + 1);
+      curr[j] = v;
+    }
+    prev2 = prev;
     prev = curr;
   }
   return prev[b.length];
@@ -149,7 +158,7 @@ export function editDistance(a: string, b: string) {
 function synonymTags(word: string): string[] {
   const exact = synonyms[word];
   if (exact) return Array.isArray(exact) ? exact : [exact];
-  const tolerance = word.length >= 8 ? 2 : word.length >= 5 ? 1 : 0;
+  const tolerance = word.length >= 7 ? 2 : word.length >= 5 ? 1 : 0;
   if (!tolerance) return [];
   let best: string[] = [],
     dist = Infinity;
@@ -189,6 +198,11 @@ export function suggestCategories(query: string) {
   for (const [word, tag] of Object.entries(synonyms))
     if (word.startsWith(q) || q.startsWith(word))
       (Array.isArray(tag) ? tag : [tag]).forEach((t) => tags.add(t));
+  // Fuzzy fallback so typos like "groery", "pahrmacy", or "coffie" still
+  // surface their category row in autocomplete.
+  if (!tags.size) {
+    for (const t of matchCategory(q)) tags.add(t);
+  }
   return Object.keys(categories).filter((label) => {
     const name = label.toLowerCase();
     return (
@@ -315,8 +329,9 @@ export type Stop = {
   candidates: Place[];
   dwell: number;
   pin?: Pin;
-  pool?: number; // raw candidate pool before the routable cap — scarcity signal
-  alternates?: Place[]; // deeper unrouted candidates — options/dropdown pool
+  deadlineMs?: number;
+  pool?: number;
+  alternates?: Place[];
 };
 export function pinError(stops: { pin?: Pin }[]) {
   const n = stops.length;
@@ -386,7 +401,8 @@ export function scanOrder(
     beam?: number;
     tz?: string;
     delays?: Map<string, Map<string, { d?: number; t?: number }>>;
-    verifiedOnly?: boolean; // STAGE-4
+    verifiedOnly?: boolean;
+    returnByMs?: number;
   } = {},
 ): { combo: { stop: Stop; place: Place }[]; total: number }[] {
   const n = stops.length;
@@ -428,8 +444,10 @@ export function scanOrder(
           opts.maxWalkM,
         );
         if (at === undefined) continue;
-        // STAGE-4: unverified places sort as if the leg took 1.5x as long;
-        // the real arrival still flows into the state
+        if (s.deadlineMs !== undefined && at > s.deadlineMs) continue;
+        const leaveAt = at + s.dwell * 60000;
+        if (opts.returnByMs !== undefined && leaveAt > opts.returnByMs)
+          continue;
         const key =
           opts.verifiedOnly &&
           place.confidence !== undefined &&
@@ -437,7 +455,7 @@ export function scanOrder(
             ? st.at + (at - st.at) * 1.5
             : at;
         out.push({
-          at: at + s.dwell * 60000,
+          at: leaveAt,
           key: key + s.dwell * 60000,
           combo: [...st.combo, { stop: s, place }],
           left: st.left.filter((x) => x !== s),
@@ -475,7 +493,12 @@ export function scanOrder(
           Infinity;
       }
       const key = st.combo.map((v) => `${v.stop.id}:${v.place.id}`).join("|");
-      if (seen.has(key) || !Number.isFinite(end)) return [];
+      if (
+        seen.has(key) ||
+        !Number.isFinite(end) ||
+        (opts.returnByMs !== undefined && end > opts.returnByMs)
+      )
+        return [];
       seen.add(key);
       return [{ combo: st.combo, total: (end - departMs) / 1000 }];
     })
@@ -629,6 +652,53 @@ export function routeScore(
 // to one chain. Up to `maxRoutes` keystones get fully planned, ranked by the
 // whole route's duration so the best-served destination wins (the express-
 // line Michaels beats the closer-but-awkward one).
+function routeSignature(chain: TripChain): Set<string> {
+  const sig = new Set<string>();
+  for (const v of chain.visits) {
+    sig.add(`p:${v.place.id}`);
+    for (const l of v.trip.legs)
+      if (l.mode !== "WALK" && l.routeShortName)
+        sig.add(`r:${l.routeShortName}`);
+  }
+  for (const l of chain.returnTrip?.legs ?? [])
+    if (l.mode !== "WALK" && l.routeShortName) sig.add(`r:${l.routeShortName}`);
+  return sig;
+}
+function jaccard(a: Set<string>, b: Set<string>) {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const x of a) if (b.has(x)) shared++;
+  return shared / (a.size + b.size - shared);
+}
+export function diversifyRoutes(
+  routes: KeystoneRoute[],
+  maxRoutes = 3,
+  overlapPenaltyS = 600,
+): KeystoneRoute[] {
+  const remaining = [...routes].sort((a, b) => a.score - b.score);
+  const picked: KeystoneRoute[] = [];
+  const sigs: Set<string>[] = [];
+  while (remaining.length && picked.length < maxRoutes) {
+    let bestIdx = 0;
+    let bestVal = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const s = routeSignature(remaining[i].chain);
+      const maxOverlap = sigs.reduce(
+        (m, prev) => Math.max(m, jaccard(s, prev)),
+        0,
+      );
+      const val = remaining[i].score + maxOverlap * overlapPenaltyS;
+      if (val < bestVal) {
+        bestVal = val;
+        bestIdx = i;
+      }
+    }
+    const [choice] = remaining.splice(bestIdx, 1);
+    picked.push(choice);
+    sigs.push(routeSignature(choice.chain));
+  }
+  return picked;
+}
 export async function optimizeKeystones(
   origin: Place,
   stops: Stop[],
@@ -638,6 +708,7 @@ export async function optimizeKeystones(
   speed = 18,
   order?: { combo: { stop: Stop; place: Place }[]; total: number }[],
   maxRoutes = 3,
+  returnByMs?: number,
 ): Promise<KeystoneRoute[]> {
   if (
     stops.length < 2 ||
@@ -657,7 +728,6 @@ export async function optimizeKeystones(
             estimateCombo(origin, b, back, speed),
         );
   const kId = stops[keystoneIndex(stops)].id;
-  // Group ranked combos by keystone pick, preserving pool order
   const groups = new Map<string, { stop: Stop; place: Place }[][]>();
   for (const c of pool) {
     const kv = c.find((v) => v.stop.id === kId);
@@ -670,13 +740,10 @@ export async function optimizeKeystones(
     throw new Error(
       "No trip with distinct places is available. Choose different stops or broaden your searches.",
     );
-  // Keystone groups are independent routes — plan them together and let
-  // the fetch queue bound real concurrency (legs inside a route still
-  // sequence, since each departs after the previous arrival + dwell).
   let error: unknown;
   const routes = (
     await Promise.all(
-      [...groups.values()].slice(0, maxRoutes).map(async (combos) => {
+      [...groups.values()].slice(0, maxRoutes + 2).map(async (combos) => {
         try {
           const chain = await planCombo(
             origin,
@@ -685,10 +752,23 @@ export async function optimizeKeystones(
             back,
             plan,
           );
+          const endMs = Date.parse(
+            chain.returnTrip?.endTime ??
+              chain.visits.at(-1)?.trip.endTime ??
+              "",
+          );
+          const latePenalty =
+            returnByMs !== undefined &&
+            Number.isFinite(endMs) &&
+            endMs > returnByMs
+              ? 1_000_000 + (endMs - returnByMs) / 1000
+              : 0;
+          const scored = routeScore(chain, stops, kId);
           return {
             keystone: combos[0].find((v) => v.stop.id === kId)!,
             chain,
-            ...routeScore(chain, stops, kId),
+            options: scored.options,
+            score: scored.score + latePenalty,
           };
         } catch (e) {
           if (e instanceof DOMException && e.name === "AbortError") throw e;
@@ -700,5 +780,5 @@ export async function optimizeKeystones(
   ).filter((r): r is KeystoneRoute => r !== null);
   if (!routes.length)
     throw error || new Error("No complete trip could be routed.");
-  return routes.sort((a, b) => a.score - b.score);
+  return diversifyRoutes(routes, maxRoutes);
 }

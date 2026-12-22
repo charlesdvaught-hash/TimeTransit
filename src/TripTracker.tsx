@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Leg, Place } from "./core";
+import type { Leg, Place, TripChain } from "./core";
 import {
   transitLeg,
   simulationTrace,
@@ -16,6 +16,7 @@ import { liveVehicle } from "./transit";
 import { loadScanIndex } from "./scanData";
 import { inCoverage } from "./scan";
 import {
+  checkChainDeadlines,
   liveBusFor,
   lookAheadBails,
   watchJourney,
@@ -41,11 +42,15 @@ function alertPing() {
 
 export function TripTracker({
   legs,
+  chain,
+  returnByMs,
   onApply,
   onBus,
   onDestPois,
 }: {
   legs: Leg[];
+  chain?: TripChain | null;
+  returnByMs?: number;
   onApply?: (from: { lat: number; lon: number }, at: number) => void;
   onBus?: (pos: { lat: number; lon: number } | null) => void;
   onDestPois?: (pois: Place[]) => void;
@@ -277,6 +282,53 @@ export function TripTracker({
           />
         </p>
       )}
+      {tracking.active &&
+        chain?.visits?.length &&
+        (() => {
+          const delayMs =
+            busInfo?.eta && transit[tracking.watch?.legIndex ?? 0]
+              ? Math.max(
+                  0,
+                  busInfo.eta -
+                    Date.parse(
+                      transit[tracking.watch?.legIndex ?? 0].startTime || "",
+                    ),
+                )
+              : 0;
+          const risk = checkChainDeadlines(chain, {
+            nowMs: Date.now(),
+            delayMs: Number.isFinite(delayMs) ? delayMs : 0,
+            returnByMs,
+          });
+          if (!risk.atRisk) return null;
+          const parts: string[] = [];
+          if (risk.breachedStops.length) {
+            const first = risk.breachedStops[0];
+            parts.push(`${first.label} ~${first.lateMin} min past deadline`);
+          }
+          if (risk.returnLateMin !== undefined)
+            parts.push(`return ~${risk.returnLateMin} min late`);
+          return (
+            <p className="reroute-notice" role="alert">
+              Deadline at risk: {parts.join(" · ")}
+              {onApply && tracking.watch?.fix && (
+                <button
+                  onClick={() =>
+                    onApply(
+                      {
+                        lat: tracking.watch!.fix!.lat,
+                        lon: tracking.watch!.fix!.lon,
+                      },
+                      Date.now(),
+                    )
+                  }
+                >
+                  Re-route remaining
+                </button>
+              )}
+            </p>
+          );
+        })()}
       {bails[0] && tracking.active && (
         <p className="reroute-notice" role="alert">
           Exit in {bails[0].stopsAhead} stop

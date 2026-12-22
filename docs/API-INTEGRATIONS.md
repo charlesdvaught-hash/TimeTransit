@@ -227,9 +227,10 @@ strict:true, schema}}`, `reasoning_effort:"low"`,
   the worker strips them via `geminiSchema()`.
 - Tasks: `parse` (free text → anchors/categories/related_terms/min_rating/
   max_price), `rank` ({query, candidates:[{name,kind}]} → ranked_indices),
-  `assist` (AdventurePlan; `depart_at`/`return_by` clamped to a rolling ~62-day
-  window by schema pattern — models emit `null` out of window rather than
-  bending dates; the client's `fresh()` drops leaks anyway), `suggest`
+  `assist` (AdventurePlan with optional per-stop `deadline`;
+  `deadline`/`depart_at`/`return_by` clamped to a rolling ~62-day window on
+  `depart_at`/`return_by` — models emit `null` out of window rather than
+  bending dates; client `fresh()` drops past leaks anyway), `suggest`
   (intent → ≤6 `{name, area}` place suggestions — niche/out-of-area picks the
   model believes exist; client geocode-verifies every name via Photon before
   it can become a candidate).
@@ -281,17 +282,23 @@ to `category` with a visible note on no match.
 
 ## Failure model
 
-- **Silent self-disable:** Transit (401/403/404), TomTom (401/403/429), Google
-  Places (500), sync (no config → never called; relay 503s without
-  `TT_SYNC_TOKEN` — expected). Optional features vanish; core keeps working.
-- **Ordered fallback:** `liveSource.ts` chains providers with a 60 s per-source
-  cooldown and timeout-bounded calls; `fallbackEta.ts` keeps ETAs coming from
-  index schedule + GTFS-RT delay when live providers are down. Provider order
-  is context-aware — local index/relay first for planning and boards, Transit
-  first for guidance/tracking.
-- **Visible failures:** Photon/MOTIS errors surface as-is — no synthetic
-  results. Public services can be slow, unavailable, or rate-limited; a slow
-  `one-to-all` (2.5 s race) just skips pre-ranking.
+- **Silent self-disable & timed cooldowns:** `src/resilience.ts` backs
+  `syncClient.ts`, `events.ts`, `gmaps.ts`, `transit.ts` (5xx/429), and
+  `tomtom.ts` (429/5xx) with exponential cooldown breakers that recover on
+  cooldown expiry or browser `online`. Hard session stops remain for
+  invalid/missing keys (`401`/`403`/`404` on Transit; `401`/`403` on TomTom);
+  unconfigured `503`/`500` responses use a longer cooldown.
+- **Relay stale-while-error shielding:** `worker/transit-relay.js` caches
+  `/gtfsrt/*`, `/api/arrivals`, `/events`, `/api/board`, and `/api/nearby` via
+  `caches.default` and returns last-good copies with `x-feed-stale: 1` and
+  `x-feed-age-ms` when upstreams fail. Transit `/v4/*` and `/gmaps/*` stay
+  strictly uncached.
+- **Transient retry & schedule-only fallback:** `src/api.ts` retries
+  idempotent GETs up to 2 times on `TypeError` and `429`/`502`/`503`/`504`
+  (`Retry-After` honored, jittered backoff, 10 s timeout). Inside OCTA
+  coverage, failed `plan`/`optimizeKeystones` calls fall back to
+  `scanItinerary()` (clearly labeled schedule-only). Outside coverage, real
+  upstream errors surface as-is — no synthetic results.
 - **Caching:** all external JSON shares the ≤3-concurrency queue and a 500-cap
   in-memory session cache; SW keeps Transit responses uncached (terms), while
   Photon/Transitous get NetworkFirst 24 h and the scan/places indexes get

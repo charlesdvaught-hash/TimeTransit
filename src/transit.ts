@@ -1,5 +1,6 @@
 import { distance, type Leg, type TripChain } from "./core";
 import type { LiveSource } from "./liveSource";
+import { createBreaker, onBrowserOnline, timeoutSignal } from "./resilience";
 export type LiveDeparture = {
   routeName: string;
   headsign?: string;
@@ -44,12 +45,29 @@ export type RouteDeparture = {
 };
 const relay = import.meta.env.VITE_TRANSIT_RELAY || "/transit";
 let disabled = false;
+const breaker = createBreaker();
+onBrowserOnline(() => breaker.reset());
+export function resetTransitBreaker() {
+  breaker.reset();
+}
 const cache = new Map<string, unknown>();
 async function get(path: string, signal?: AbortSignal): Promise<any> {
   if (disabled) throw new Error("Transit API disabled for this session.");
+  if (!breaker.allow())
+    throw new Error("Transit API temporarily unavailable (cooling down).");
   if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
   if (cache.has(path)) return cache.get(path);
-  const response = await fetch(`${relay}${path}`, { signal });
+  const timed = timeoutSignal(8000, signal);
+  let response: Response;
+  try {
+    response = await fetch(`${relay}${path}`, { signal: timed.signal });
+  } catch (err) {
+    timed.cleanup();
+    if (signal?.aborted) throw err;
+    breaker.fail();
+    throw err;
+  }
+  timed.cleanup();
   if (
     response.status === 401 ||
     response.status === 403 ||
@@ -58,10 +76,13 @@ async function get(path: string, signal?: AbortSignal): Promise<any> {
     disabled = true;
     throw new Error("Transit API key missing, rejected, or no relay.");
   }
-  if (!response.ok)
+  if (!response.ok) {
+    if (response.status >= 500 || response.status === 429) breaker.fail();
     throw new Error(
       `Transit API returned ${response.status}: ${(await response.text()).slice(0, 200) || response.statusText}`,
     );
+  }
+  breaker.ok();
   const data = await response.json();
   cache.set(path, data);
   if (cache.size > 200) cache.delete(cache.keys().next().value!);

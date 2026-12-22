@@ -4,9 +4,30 @@
 
 A map-first, key-free transit explorer. It ranks nearby places by real
 door-to-door journey time (walk + wait + ride + transfers), not distance.
-Single-page Vite + React 19 + TypeScript app; **no backend, no accounts**.
-All persistent state lives in `localStorage`. Optional Transit API
-(transitapp.com) integration adds live departure ETAs to selected journeys.
+**Local-first, zero-cost hybrid:** single-page Vite + React 19 + TypeScript PWA
+(`localStorage` + prebuilt GTFS/Overture indexes are primary, with no required
+paid backend or database) plus optional free-tier Cloudflare Workers
+(`worker/transit-relay.js`, `site/index.js`) for CORS-less/keyed relays,
+upstream stale-while-error shielding, and cross-device KV sync.
+
+## Scope & non-goals
+
+In scope: journey-time-ranked nearby places, single-destination and
+`+`-syntax multi-stop/Adventure planning, live departures/tracking, and
+resilience during temporary server drops at **$0 setup/prototyping cost**.
+Not built: dedicated backend DB (Postgres/Redis), custom account system,
+payments. Build plan + skill map: `docs/BUILD-PLAN.md`.
+
+### Adventures status (implemented foundation, partial constraints)
+
+Unlike older reviews claiming multi-stop was deleted, only the old tab UI
+(`MultiStopPlanner.tsx`) was removed. `+`-syntax routing and the AI Adventure
+Assistant already live in `src/core.ts` (`scanOrder`, `optimizeKeystones`),
+`src/tripCandidates.ts`, `src/assistant.ts`, `src/AdventureAssistant.tsx`,
+`src/semantic.ts`, and `src/discovery.ts`. Product bet: riders' binding
+constraint is the **timetable, not distance** (hit deadlines + miss no bus).
+Remaining gaps tracked in `docs/BUILD-PLAN.md` Phase 3: per-stop closing
+deadlines, hard `return_by` pruning, corridor diversity, and dynamic re-route.
 
 ## Documentation
 
@@ -28,27 +49,46 @@ conventions:
   retention
 - `docs/DEVELOPMENT.md` — commands, env vars, tests, data preprocessing,
   troubleshooting
+- `docs/BUILD-PLAN.md` — phased resilience, zero-cost hybrid, and Adventures
+  plan with GitHub skill links
 
 ## Commands
 
-On Windows use `npm.cmd` / `npx.cmd` (the Git Bash npm shim is unreliable here).
+Canonical runtime: **Node.js 22.12+ / npm**. On Windows use `npm.cmd` /
+`npx.cmd` (the Git Bash npm shim is unreliable here).
 
 - `npm install`
 - `npm run dev -- --port 5173`
 - `npm run build` — `tsc -b && vite build`; emits an installable PWA to `dist/`
-- `npx vitest run` — unit tests; two live-API suites skip unless `LIVE=1`
+- `npx vitest run` — unit tests; four live-API suites skip unless `LIVE=1`
+  (run `LIVE=1` before releases touching `api.ts`, `transit.ts`, `gtfsrt.ts`,
+  or `scan.ts`)
 - `npx prettier --check .` / `npm run format` — formatting is enforced
 
-Verify any change with `npx.cmd tsc -b` + `npx.cmd vitest run` before calling it done.
+Verify any change with `npx tsc -b && npx vitest run && npx prettier --check .`
+(with `.cmd` on Windows) before calling it done. If a doc and this file
+disagree, **docs win** — fix the doc, then update the stub here.
+
+## Never
+
+- Never ship secrets in the client bundle (only `VITE_*` vars reach `dist/`).
+- Never invent synthetic fallback data (missing fields stay missing; label
+  schedule-only or cached results honestly).
+- Never cache Transit API `/v4/*` responses (terms §8.2).
+- Never resurrect `MultiStopPlanner.tsx` (extend `+` syntax / Adventure flow).
+- Never commit `.env*` or `worker/.dev.vars`.
 
 ## Conventions
 
 - **Secrets never ship**: only `VITE_*` vars reach the bundle; the Transit key
   lives server-side (dev proxy or Worker env secret). `.env*` is gitignored —
   edit it via shell if tooling refuses.
-- **No synthetic fallbacks**: public services fail visibly; missing data fields
-  are never invented. Transit features degrade silently (the app predates the key).
-- **Compact code**: terse TS matching surrounding style; no explanatory comments.
+- **No synthetic fallbacks**: keyless core services fail visibly when no
+  real fallback exists; missing data fields are never invented. Optional
+  keyed/additive integrations (Transit API, TomTom, LLM, Google Places, events)
+  degrade silently by design — the app predates every one of them.
+- **Compact code**: terse TS matching surrounding style; no explanatory
+  comments (prose belongs in `docs/`, not source comments).
 - **Pure logic in `core.ts`/`transit.ts` matchers**, React/network at the edges —
   that's what makes it testable. Keep it that way.
 - **Tests mock `fetch`** (vitest `vi.spyOn`). `api.ts`'s module-level cache

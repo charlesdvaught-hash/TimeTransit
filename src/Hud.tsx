@@ -66,7 +66,9 @@ export function Hud({ controller }: { controller: TransitController }) {
           </div>
           <TripTracker
             legs={legs}
-            onApply={chain ? undefined : controller.reroute}
+            chain={chain}
+            returnByMs={controller.returnByMs}
+            onApply={controller.reroute}
             onBus={controller.setLiveBus}
             onDestPois={controller.setRidePois}
           />

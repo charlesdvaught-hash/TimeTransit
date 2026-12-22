@@ -83,6 +83,19 @@ export default defineConfig(({ mode }) => {
                 expiration: { maxEntries: 150, maxAgeSeconds: 86400 },
               },
             },
+            {
+              urlPattern: /\/(transit|v4)\//,
+              handler: "NetworkOnly",
+            },
+            {
+              urlPattern: /\/api\/(health|nearby)(\?|$)/,
+              handler: "NetworkFirst",
+              options: {
+                cacheName: "relay-status",
+                networkTimeoutSeconds: 4,
+                expiration: { maxEntries: 20, maxAgeSeconds: 120 },
+              },
+            },
           ],
         },
       }),

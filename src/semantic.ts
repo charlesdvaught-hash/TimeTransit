@@ -5,6 +5,14 @@ import { distance, matchCategory, type Place } from "./core";
 import { inCoverage, type ScanIndex } from "./scan";
 import { loadScanIndex } from "./scanData";
 import type { AiMode, SemanticParseResult } from "./contracts";
+import { createBreaker, onBrowserOnline } from "./resilience";
+
+const llmBreaker = createBreaker();
+onBrowserOnline(() => llmBreaker.reset());
+export const llmEnabled = () => llmBreaker.allow();
+export function resetLlmBreaker() {
+  llmBreaker.reset();
+}
 
 // quota gate — only free-form sentences worth an LLM round-trip
 export function shouldParse(term: string, mode: AiMode): boolean {
@@ -140,15 +148,16 @@ export async function rankPlaces(
   signal?: AbortSignal,
 ): Promise<number[] | null> {
   const relay = import.meta.env.VITE_TRANSIT_RELAY;
-  if (!relay || !places.length) return null;
+  if (!relay || !places.length || !llmBreaker.allow()) return null;
   const key =
     query.trim().toLowerCase() +
     "|" +
     places.map((p) => p.name.toLowerCase()).join("|");
   const hit = rankSession.get(key);
   if (hit) return hit;
+  let r: Response;
   try {
-    const r = await fetch(`${relay}/llm`, {
+    r = await fetch(`${relay}/llm`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: AbortSignal.any([
@@ -167,7 +176,17 @@ export async function rankPlaces(
         ...(context ? { context } : {}),
       }),
     });
-    if (!r.ok) return null;
+  } catch {
+    if (!signal?.aborted) llmBreaker.fail();
+    return null;
+  }
+  if (!r.ok) {
+    if (r.status === 503) llmBreaker.fail({ unconfigured: true });
+    else if (r.status >= 500 || r.status === 429) llmBreaker.fail();
+    return null;
+  }
+  llmBreaker.ok();
+  try {
     const o = await r.json();
     const idx = o?.ranked_indices;
     if (!Array.isArray(idx)) return null;
@@ -194,7 +213,7 @@ export async function parseQuery(
   signal?: AbortSignal,
 ): Promise<SemanticParseResult | null> {
   const relay = import.meta.env.VITE_TRANSIT_RELAY;
-  if (!relay) return null; // dev proxy can't serve /llm — degrade silently
+  if (!relay || !llmBreaker.allow()) return null; // dev proxy can't serve /llm — degrade silently
   const key = term.trim().toLowerCase();
   const hit = session.get(key);
   if (hit) return hit;
@@ -204,8 +223,9 @@ export async function parseQuery(
     ...(context ? { context } : {}),
   };
   for (let attempt = 0; attempt < 2; attempt++) {
+    let r: Response;
     try {
-      const r = await fetch(`${relay}/llm`, {
+      r = await fetch(`${relay}/llm`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -214,7 +234,17 @@ export async function parseQuery(
           AbortSignal.timeout(2500),
         ]),
       });
-      if (!r.ok) return null;
+    } catch {
+      if (!signal?.aborted) llmBreaker.fail();
+      return null;
+    }
+    if (!r.ok) {
+      if (r.status === 503) llmBreaker.fail({ unconfigured: true });
+      else if (r.status >= 500 || r.status === 429) llmBreaker.fail();
+      return null;
+    }
+    llmBreaker.ok();
+    try {
       const v = validateParse(await r.json());
       if (v.ok) {
         session.set(key, v.result);
@@ -269,9 +299,10 @@ export async function suggestPlaces(
   signal?: AbortSignal,
 ): Promise<PlaceSuggestion[] | null> {
   const relay = import.meta.env.VITE_TRANSIT_RELAY;
-  if (!relay) return null;
+  if (!relay || !llmBreaker.allow()) return null;
+  let r: Response;
   try {
-    const r = await fetch(`${relay}/llm`, {
+    r = await fetch(`${relay}/llm`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: AbortSignal.any([
@@ -284,7 +315,17 @@ export async function suggestPlaces(
         ...(context ? { context } : {}),
       }),
     });
-    if (!r.ok) return null;
+  } catch {
+    if (!signal?.aborted) llmBreaker.fail();
+    return null;
+  }
+  if (!r.ok) {
+    if (r.status === 503) llmBreaker.fail({ unconfigured: true });
+    else if (r.status >= 500 || r.status === 429) llmBreaker.fail();
+    return null;
+  }
+  llmBreaker.ok();
+  try {
     return validateSuggest(await r.json());
   } catch {
     return null;

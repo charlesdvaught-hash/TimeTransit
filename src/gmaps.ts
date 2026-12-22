@@ -5,10 +5,28 @@
 import type { GooglePlaceDetail } from "./contracts";
 import type { Place } from "./core";
 import { readStored, writeStored } from "./storage";
+import { createBreaker, onBrowserOnline, timeoutSignal } from "./resilience";
 
-// Flips false on a 500 — the relay 500s when it has no Google key, so we stop
-// trying for the session.
+const breaker = createBreaker();
 export let gmapsEnabled = true;
+const refreshFlag = () => {
+  gmapsEnabled = breaker.allow();
+  return gmapsEnabled;
+};
+onBrowserOnline(() => {
+  breaker.reset();
+  refreshFlag();
+});
+export function resetGmapsBreaker() {
+  breaker.reset();
+  refreshFlag();
+}
+function gmapsUnconfigured(status: number, body: string) {
+  return (
+    (status === 500 || status === 503) &&
+    /not configured|GMAPS_API_KEY|missing.*key/i.test(body)
+  );
+}
 export function gmapsConfigured() {
   return !!import.meta.env.VITE_TRANSIT_RELAY;
 }
@@ -38,20 +56,28 @@ export async function placeIdFor(
 ): Promise<string | undefined> {
   const cached = ids[place.id];
   if (cached) return cached;
-  if (!gmapsConfigured() || !gmapsEnabled) return;
+  if (!gmapsConfigured() || !refreshFlag()) return;
   const at = origin ?? place;
+  const { signal, cleanup } = timeoutSignal(6000);
   try {
     const r = await fetch(
       `${relay()}/gmaps/text?query=${encodeURIComponent(
         place.name + (place.address ? `, ${place.address}` : ""),
       )}&lat=${at.lat}&lon=${at.lon}`,
+      { signal },
     );
-    if (r.status === 500) {
-      gmapsEnabled = false;
+    if (r.status >= 500) {
+      const body = await r
+        .clone()
+        .text()
+        .catch(() => "");
+      breaker.fail({ unconfigured: gmapsUnconfigured(r.status, body) });
+      refreshFlag();
       return;
     }
     if (!r.ok) return;
-    // IDs-only response carries no coords — take the first (biased) result
+    breaker.ok();
+    refreshFlag();
     const id = ((await r.json()).places?.[0]?.id as string) || undefined;
     if (id) {
       ids[place.id] = id;
@@ -59,7 +85,11 @@ export async function placeIdFor(
     }
     return id;
   } catch {
+    breaker.fail();
+    refreshFlag();
     return;
+  } finally {
+    cleanup();
   }
 }
 
@@ -83,17 +113,25 @@ export async function detailsFor(
 ): Promise<GooglePlaceDetail | undefined> {
   const hit = details.get(placeId);
   if (hit) return hit;
-  if (!gmapsConfigured() || !gmapsEnabled) return;
+  if (!gmapsConfigured() || !refreshFlag()) return;
+  const timed = timeoutSignal(6000, signal);
   try {
     const r = await fetch(
       `${relay()}/gmaps/details?place_id=${encodeURIComponent(placeId)}`,
-      { signal },
+      { signal: timed.signal },
     );
-    if (r.status === 500) {
-      gmapsEnabled = false;
+    if (r.status >= 500) {
+      const body = await r
+        .clone()
+        .text()
+        .catch(() => "");
+      breaker.fail({ unconfigured: gmapsUnconfigured(r.status, body) });
+      refreshFlag();
       return;
     }
     if (!r.ok) return;
+    breaker.ok();
+    refreshFlag();
     const d = await r.json();
     const detail: GooglePlaceDetail = {};
     if (typeof d.rating === "number") detail.rating = d.rating;
@@ -107,30 +145,41 @@ export async function detailsFor(
     details.set(placeId, detail);
     return detail;
   } catch {
+    if (!signal?.aborted) {
+      breaker.fail();
+      refreshFlag();
+    }
     return;
+  } finally {
+    timed.cleanup();
   }
 }
 
 export type GmapsCandidate = { place: Place; detail: GooglePlaceDetail };
-// PHASE-B: text search for parsed/vibe queries — returns directly-plannable
-// candidates (coords + rating + price in the widened field mask, one request).
-// Google fields are session-cached; display stays panel-only per terms.
 export async function searchPlaces(
   query: string,
   at: { lat: number; lon: number },
   signal?: AbortSignal,
 ): Promise<GmapsCandidate[]> {
-  if (!gmapsConfigured() || !gmapsEnabled) return [];
+  if (!gmapsConfigured() || !refreshFlag()) return [];
+  const timed = timeoutSignal(6000, signal);
   try {
     const r = await fetch(
       `${relay()}/gmaps/text?query=${encodeURIComponent(query)}&lat=${at.lat}&lon=${at.lon}`,
-      { signal },
+      { signal: timed.signal },
     );
-    if (r.status === 500) {
-      gmapsEnabled = false;
+    if (r.status >= 500) {
+      const body = await r
+        .clone()
+        .text()
+        .catch(() => "");
+      breaker.fail({ unconfigured: gmapsUnconfigured(r.status, body) });
+      refreshFlag();
       return [];
     }
     if (!r.ok) return [];
+    breaker.ok();
+    refreshFlag();
     const places = ((await r.json()).places ?? []) as Record<string, unknown>[];
     const out: GmapsCandidate[] = [];
     for (const p of places.slice(0, 8)) {
@@ -161,7 +210,13 @@ export async function searchPlaces(
     saveIds();
     return out;
   } catch {
+    if (!signal?.aborted) {
+      breaker.fail();
+      refreshFlag();
+    }
     return [];
+  } finally {
+    timed.cleanup();
   }
 }
 

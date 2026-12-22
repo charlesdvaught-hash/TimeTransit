@@ -38,7 +38,7 @@ describe("nameScore", () => {
     ).toBeGreaterThan(nameScore("partners federal credit union", "Partners"));
   });
 
-  it("matches on prefixes and small typos", () => {
+  it("matches on prefixes, transpositions, accents, and joined words", () => {
     expect(
       nameScore("partners fed credit", "Partners Federal Credit Union"),
     ).toBeGreaterThan(0);
@@ -51,6 +51,16 @@ describe("nameScore", () => {
     expect(
       nameScore("partnrs", "Partners Federal Credit Union"),
     ).toBeGreaterThan(0);
+    // Damerau-Levenshtein transpositions cost 1 edit
+    expect(nameScore("taregt", "Target")).toBeGreaterThan(0);
+    expect(nameScore("pahrmacy", "CVS Pharmacy")).toBeGreaterThan(0);
+    expect(nameScore("starbcuks", "Starbucks")).toBeGreaterThan(0);
+    // Diacritics fold cleanly
+    expect(nameScore("cafe", "Café de Olla")).toBeGreaterThan(0);
+    expect(nameScore("taqueria", "Taquería Guadalajara")).toBeGreaterThan(0);
+    // Joined / split words
+    expect(nameScore("traderjoes", "Trader Joe's")).toBeGreaterThan(900);
+    expect(nameScore("star bucks", "Starbucks")).toBeGreaterThan(900);
   });
 
   it("ignores filler words and punctuation", () => {

@@ -1,9 +1,9 @@
 # Data & Privacy
 
 What TimeTransit stores, where it goes, and what leaves the browser. The
-short version: no backend, no accounts, no analytics, no raw GPS history.
-Local storage is the primary data layer; an optional KV mirror syncs a small
-blob across devices.
+short version: no required backend DB, no TimeTransit accounts, no analytics,
+and no raw GPS history. Local storage is the primary data layer; an optional
+free-tier Cloudflare KV mirror syncs a small blob across devices.
 
 ## Local storage (primary store)
 
@@ -20,7 +20,8 @@ All persistence is `localStorage` via `src/storage.ts` (`readStored` /
 | `tt_bookmarks_v1`            | Saved places (Home/Work/Gym/custom)                                                                                                                      | 4      |
 | `tt_recent_searches_v1`      | Recent-search chips                                                                                                                                      | 8      |
 | `tt_favorite_lines_v1`       | Starred transit lines                                                                                                                                    | 32     |
-| `tt_last_plan_cache_v1`      | Last displayed trip, for offline restore                                                                                                                 | 1      |
+| `tt_last_plan_cache_v1`      | Last displayed trip (single-stop results or multi-stop `TripChain`), for offline restore                                                                 | 1      |
+| `tt_sync_dirty_v1`           | Boolean flag marking pending local edits awaiting `/api/state` sync flush                                                                                | 1      |
 | `tt_worker_sync_v1`          | Self-hosted sync config `{url, token}`                                                                                                                   | 1      |
 
 Storage failures display a warning; in-memory use still works. The

@@ -38,6 +38,7 @@ import {
   inCoverage,
   reachableStops,
   scan,
+  scanItinerary,
   type ScanIndex,
   type ScanResult,
 } from "./scan";
@@ -118,6 +119,8 @@ export function useTripSearch({
   dwell,
   dwells,
   stopPins,
+  stopDeadlines = [],
+  returnByMs,
   back,
   recordRecent,
   setError,
@@ -132,6 +135,8 @@ export function useTripSearch({
   dwell: number;
   dwells: number[];
   stopPins: (Pin | undefined)[];
+  stopDeadlines?: (number | undefined)[];
+  returnByMs?: number;
   back: boolean;
   recordRecent: (term: string) => void;
   setError: Dispatch<SetStateAction<string>>;
@@ -150,6 +155,7 @@ export function useTripSearch({
     [chains, setChains] = useState<KeystoneRoute[]>([]),
     [chainWarnings, setChainWarnings] = useState<string[]>([]), // STAGE-3
     [chainNote, setChainNote] = useState(""),
+    [scheduleOnly, setScheduleOnly] = useState(false),
     [interpreted, setInterpreted] = useState<string | null>(null), // STAGE-1
     [liveDepartures, setLiveDepartures] = useState<
       Record<number, LiveDeparture>
@@ -442,7 +448,17 @@ export function useTripSearch({
           .map((p, i) => [p.id, i + 1]),
       );
       setProgress([0, planned.length]);
+      setScheduleOnly(false);
       let done = 0;
+      let usedScheduleFallback = false;
+      const delaysForFallback =
+        scanIdx &&
+        inCoverage(scanIdx, origin) &&
+        start.getTime() - Date.now() < 2 * 3600 * 1000
+          ? await trySource("octa-rt", () => fetchTripDelays(c.signal), {
+              timeoutMs: 4_000,
+            }).catch(() => undefined)
+          : undefined;
       const found: Result[] = [];
       let index = 0;
       await Promise.all(
@@ -479,10 +495,30 @@ export function useTripSearch({
                 );
               }
             } catch (e) {
-              if (!c.signal.aborted)
+              if (c.signal.aborted) continue;
+              const fallbackTrip =
+                scanIdx && inCoverage(scanIdx, origin) && inCoverage(scanIdx, p)
+                  ? scanItinerary(scanIdx, origin, p, start.getTime(), {
+                      walkSpeed: preferences.walkingSpeed,
+                      maxWalkM: preferences.walkDistance,
+                      delays: delaysForFallback,
+                    })
+                  : undefined;
+              if (fallbackTrip) {
+                usedScheduleFallback = true;
+                found.push({
+                  place: p,
+                  trip: fallbackTrip as Itinerary,
+                  alternatives: [fallbackTrip as Itinerary],
+                  distance: distance(origin, p),
+                  distanceRank: distanceRanks.get(p.id) ?? i + 1,
+                });
+                setResults(rank(found));
+              } else {
                 setError(
                   `Some routes could not be loaded: ${(e as Error).message}`,
                 );
+              }
             } finally {
               done++;
               if (!c.signal.aborted) setProgress([done, planned.length]);
@@ -490,6 +526,12 @@ export function useTripSearch({
           }
         }),
       );
+      if (!c.signal.aborted && usedScheduleFallback) {
+        setScheduleOnly(true);
+        setError(
+          "Routing server unavailable — showing schedule estimates from local OCTA index.",
+        );
+      }
       if (!c.signal.aborted && !tripAbort.current && found.length)
         setSelected(rank(found)[0]);
       // WAVE-2: every fetch failed while offline → fall back to the
@@ -536,6 +578,7 @@ export function useTripSearch({
     tripAbort.current = c;
     setQuery(term);
     setTripBusy(true);
+    setScheduleOnly(false);
     setError("");
     tripCache.current.setOfflineCache(null);
     const speed = calibratedSpeed();
@@ -615,6 +658,9 @@ export function useTripSearch({
             candidates: hit ? [hit] : [],
             dwell: dwells[i] ?? dwell,
             pin: syntaxPin ?? stopPins[i],
+            ...(stopDeadlines[i] !== undefined
+              ? { deadlineMs: stopDeadlines[i] }
+              : {}),
           };
         }),
         (query) =>
@@ -647,16 +693,38 @@ export function useTripSearch({
       );
       const scanIdx = await scanPromise; // settled alongside corridorReady
       const delays = await delaysPromise; // started before resolution
-      const order =
+      const hasTimeWindow =
+        returnByMs !== undefined ||
+        resolved.some((s) => s.deadlineMs !== undefined);
+      let order =
         scanIdx && inCoverage(scanIdx, origin)
           ? scanOrder(scanIdx, origin, resolved, start.getTime(), {
               back,
               walkSpeed: preferences.walkingSpeed,
               maxWalkM: preferences.walkDistance,
               delays,
-              verifiedOnly: preferences.verifiedOnly, // STAGE-4
+              verifiedOnly: preferences.verifiedOnly,
+              returnByMs,
             })
           : undefined;
+      let windowFallbackNote = "";
+      if (order && !order.length && hasTimeWindow && scanIdx) {
+        order = scanOrder(
+          scanIdx,
+          origin,
+          resolved.map((s) => ({ ...s, deadlineMs: undefined })),
+          start.getTime(),
+          {
+            back,
+            walkSpeed: preferences.walkingSpeed,
+            maxWalkM: preferences.walkDistance,
+            delays,
+            verifiedOnly: preferences.verifiedOnly,
+          },
+        );
+        windowFallbackNote =
+          "No route meets every deadline/return-by — showing closest achievable order.";
+      }
       if (order && resolved.some((s) => s.pin)) {
         const free = scanOrder(
           scanIdx!,
@@ -668,27 +736,68 @@ export function useTripSearch({
             walkSpeed: preferences.walkingSpeed,
             maxWalkM: preferences.walkDistance,
             delays,
-            verifiedOnly: preferences.verifiedOnly, // STAGE-4
+            verifiedOnly: preferences.verifiedOnly,
+            returnByMs: windowFallbackNote ? undefined : returnByMs,
           },
         );
         const saved = (order[0]?.total ?? 0) - (free[0]?.total ?? 0);
         if (saved > 120 && free[0]) {
           const seq = free[0].combo.map((v) => v.stop.label).join(" → ");
           setChainNote(
-            `Reordering as ${seq} saves about ${Math.round(saved / 60)} min`,
+            [
+              windowFallbackNote,
+              `Reordering as ${seq} saves about ${Math.round(saved / 60)} min`,
+            ]
+              .filter(Boolean)
+              .join(" · "),
           );
-        } else setChainNote("");
-      } else setChainNote("");
+        } else setChainNote(windowFallbackNote);
+      } else setChainNote(windowFallbackNote);
+      let usedScheduleFallback = false;
       const routes = await optimizeKeystones(
         origin,
         resolved,
         start,
         back,
-        (a, b, t) =>
-          plan(a, b, t, c.signal, preferences, recordProviders, arriveBy),
+        async (a, b, t) => {
+          try {
+            return await plan(
+              a,
+              b,
+              t,
+              c.signal,
+              preferences,
+              recordProviders,
+              arriveBy,
+            );
+          } catch (e) {
+            if (c.signal.aborted) throw e;
+            const fb =
+              scanIdx && inCoverage(scanIdx, a) && inCoverage(scanIdx, b)
+                ? scanItinerary(scanIdx, a, b, t.getTime(), {
+                    walkSpeed: preferences.walkingSpeed,
+                    maxWalkM: preferences.walkDistance,
+                    delays,
+                  })
+                : undefined;
+            if (fb) {
+              usedScheduleFallback = true;
+              return fb as Itinerary;
+            }
+            throw e;
+          }
+        },
         speed,
         order,
+        3,
+        returnByMs,
       );
+      if (!c.signal.aborted && usedScheduleFallback) {
+        setScheduleOnly(true);
+        setError(
+          "Routing server unavailable — showing schedule estimates from local OCTA index.",
+        );
+      }
       if (!c.signal.aborted) {
         const trip = routes[0].chain;
         setChains(routes);
@@ -740,25 +849,130 @@ export function useTripSearch({
         }
       }
     } catch (e) {
-      if (!c.signal.aborted) setError((e as Error).message);
+      if (!c.signal.aborted) {
+        if (e instanceof TypeError && tripCache.current.restoreCachedPlan())
+          setError("");
+        else setError((e as Error).message);
+      }
     } finally {
       if (!c.signal.aborted) setTripBusy(false);
     }
   }
-  // mid-trip reroute: replace the selected journey with the best plan from
-  // the rider's current position (watchdog "Switch route" action)
+  // mid-trip reroute: replace the selected journey — or re-solve remaining
+  // unvisited stops in an active multi-stop chain — from the rider's position
   async function reroute(from: { lat: number; lon: number }, at: number) {
-    if (!selected || chain) return;
+    const here: Place = { id: "reroute", name: "Current location", ...from };
+    if (chain) {
+      const remaining = chain.visits.filter((v) => {
+        const end = Date.parse(v.trip.endTime);
+        return !Number.isFinite(end) || end > at;
+      });
+      if (remaining.length < 2) {
+        if (!remaining.length) return;
+        const target = remaining[0];
+        const scanIdx = await loadScanIndex().catch(() => undefined);
+        const trip = await plan(
+          here,
+          target.place,
+          new Date(at),
+          undefined,
+          preferences,
+        ).catch(() =>
+          scanIdx &&
+          inCoverage(scanIdx, here) &&
+          inCoverage(scanIdx, target.place)
+            ? (scanItinerary(scanIdx, here, target.place, at, {
+                walkSpeed: preferences.walkingSpeed,
+                maxWalkM: preferences.walkDistance,
+              }) as Itinerary | undefined)
+            : undefined,
+        );
+        if (!trip) return;
+        setChain({
+          visits: [{ stop: target.stop, place: target.place, trip }],
+          duration: trip.duration + target.stop.dwell * 60,
+        });
+        return;
+      }
+      const scanIdx = await loadScanIndex().catch(() => undefined);
+      const stops = remaining.map((v) => ({
+        ...v.stop,
+        candidates: [v.place],
+      }));
+      const order =
+        scanIdx && inCoverage(scanIdx, here)
+          ? scanOrder(scanIdx, here, stops, at, {
+              back: !!chain.returnTrip,
+              walkSpeed: preferences.walkingSpeed,
+              maxWalkM: preferences.walkDistance,
+              returnByMs,
+            })
+          : undefined;
+      let usedFallback = false;
+      const routes = await optimizeKeystones(
+        here,
+        stops,
+        new Date(at),
+        !!chain.returnTrip,
+        async (a, b, t) => {
+          try {
+            return await plan(a, b, t, undefined, preferences);
+          } catch (e) {
+            const fb =
+              scanIdx && inCoverage(scanIdx, a) && inCoverage(scanIdx, b)
+                ? scanItinerary(scanIdx, a, b, t.getTime(), {
+                    walkSpeed: preferences.walkingSpeed,
+                    maxWalkM: preferences.walkDistance,
+                  })
+                : undefined;
+            if (fb) {
+              usedFallback = true;
+              return fb as Itinerary;
+            }
+            throw e;
+          }
+        },
+        calibratedSpeed(),
+        order?.length ? order : undefined,
+        3,
+        returnByMs,
+      ).catch(() => undefined);
+      if (!routes?.length) return;
+      if (usedFallback) setScheduleOnly(true);
+      setChains(routes);
+      setChain(routes[0].chain);
+      setChainWarnings([
+        `Re-routed ${remaining.length} remaining stops from current location.`,
+      ]);
+      return;
+    }
+    if (!selected) return;
+    const scanIdx = await loadScanIndex().catch(() => undefined);
     const opts = await planOptions(
-      { id: "reroute", name: "Current location", ...from },
+      here,
       selected.place,
       new Date(at),
       undefined,
       preferences,
     ).catch(() => undefined);
-    if (!opts?.length) return;
+    if (opts?.length) {
+      setLiveChoice(null);
+      setSelected({ ...selected, trip: opts[0], alternatives: opts.slice(1) });
+      return;
+    }
+    const fb =
+      scanIdx &&
+      inCoverage(scanIdx, here) &&
+      inCoverage(scanIdx, selected.place)
+        ? (scanItinerary(scanIdx, here, selected.place, at, {
+            walkSpeed: preferences.walkingSpeed,
+            maxWalkM: preferences.walkDistance,
+          }) as Itinerary | undefined)
+        : undefined;
+    if (!fb) return;
+    setScheduleOnly(true);
     setLiveChoice(null);
-    setSelected({ ...selected, trip: opts[0], alternatives: opts.slice(1) });
+    setSelected({ ...selected, trip: fb, alternatives: [fb] });
   }
   return {
     query,
@@ -774,8 +988,10 @@ export function useTripSearch({
     chain,
     setChain,
     chains,
+    setChains,
     chainWarnings, // STAGE-3
     chainNote,
+    scheduleOnly,
     interpreted,
     setInterpreted,
     liveDepartures,

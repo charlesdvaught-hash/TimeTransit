@@ -109,6 +109,11 @@ describe("fuzzy category matching", () => {
     ]);
     expect(matchCategory("urgent care")).toEqual(["amenity:clinic"]);
     expect(matchCategory("pharmcy")).toEqual(["amenity:pharmacy"]);
+    expect(matchCategory("pahrmacy")).toEqual(["amenity:pharmacy"]);
+    expect(matchCategory("bakrey")).toEqual(["shop:bakery"]);
+    expect(suggestCategories("groery")).toContain("Grocery");
+    expect(suggestCategories("pahrmacy")).toContain("Pharmacy");
+    expect(suggestCategories("coffie")).toContain("Coffee");
   });
   it("keeps exact category labels on their existing tag", () => {
     expect(matchCategory("Grocery")).toEqual(["shop:supermarket"]);

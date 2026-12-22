@@ -1,4 +1,4 @@
-import type { Leg } from "./core";
+import type { Leg, TripChain } from "./core";
 import type { LookAheadBailPoint } from "./contracts";
 import {
   activeTripsFor,
@@ -417,4 +417,49 @@ export function lookAheadBails(opts: {
   return out
     .sort((a, b) => b.netTimeSavedMinutes - a.netTimeSavedMinutes)
     .slice(0, 3);
+}
+
+export type ChainDeadlineStatus = {
+  atRisk: boolean;
+  breachedStops: { visit: number; label: string; lateMin: number }[];
+  returnLateMin?: number;
+};
+
+// Pure downstream deadline check for an active multi-stop TripChain: shifts
+// expected arrival forward by any elapsed overrun (`delayMs`) and reports
+// unvisited stops missing `stop.deadlineMs` or a final `returnByMs` target.
+export function checkChainDeadlines(
+  chain: TripChain,
+  opts: { nowMs: number; delayMs?: number; returnByMs?: number },
+): ChainDeadlineStatus {
+  const shiftMs = Math.max(0, opts.delayMs ?? 0);
+  const breachedStops: ChainDeadlineStatus["breachedStops"] = [];
+  chain.visits.forEach((v, i) => {
+    const arrMs = Date.parse(v.trip?.endTime ?? "");
+    if (!Number.isFinite(arrMs) || arrMs + shiftMs <= opts.nowMs) return;
+    if (
+      v.stop?.deadlineMs !== undefined &&
+      arrMs + shiftMs > v.stop.deadlineMs
+    ) {
+      breachedStops.push({
+        visit: i,
+        label: v.stop.label,
+        lateMin: Math.ceil((arrMs + shiftMs - v.stop.deadlineMs) / 60000),
+      });
+    }
+  });
+  const endMs = Date.parse(
+    chain.returnTrip?.endTime ?? chain.visits.at(-1)?.trip?.endTime ?? "",
+  );
+  const returnLateMin =
+    opts.returnByMs !== undefined &&
+    Number.isFinite(endMs) &&
+    endMs + shiftMs > opts.returnByMs
+      ? Math.ceil((endMs + shiftMs - opts.returnByMs) / 60000)
+      : undefined;
+  return {
+    atRisk: breachedStops.length > 0 || returnLateMin !== undefined,
+    breachedStops,
+    ...(returnLateMin !== undefined ? { returnLateMin } : {}),
+  };
 }

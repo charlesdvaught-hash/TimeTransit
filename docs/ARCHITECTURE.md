@@ -1,10 +1,12 @@
 # Architecture
 
-TimeTransit is a single-page application: Vite + React 19 + TypeScript, no
-backend, no accounts. All persistent state lives in `localStorage`. Two
-optional Cloudflare Workers provide the integrations a browser cannot do
-key-free or CORS-free (see [DEPLOYMENT.md](DEPLOYMENT.md)). Everything on this
-page is the client unless noted.
+TimeTransit is a **local-first, zero-cost hybrid** single-page application:
+Vite + React 19 + TypeScript PWA with `localStorage` and prebuilt GTFS/Overture
+indexes as the primary store (no required paid backend, database, or account
+system). Two optional free-tier Cloudflare Workers provide CORS-less/keyed
+integrations, upstream stale-while-error shielding, and cross-device KV sync
+(see [DEPLOYMENT.md](DEPLOYMENT.md)). Everything on this page is the client
+unless noted.
 
 ## Design rules
 
@@ -155,7 +157,7 @@ truth for the UI; `localStorage` is the persistence layer (see
 - Font: "Jockey One" (Tahoma/system fallback) — single-weight display face,
   so bold text is browser-synthesized.
 
-## Server components (not the app backend)
+## Optional edge workers (relay + hosted gate)
 
 - `worker/transit-relay.js` — the only server-side integration point: key
   injection, keyless-feed relay, LLM fan-out, event aggregation, Google Places,
